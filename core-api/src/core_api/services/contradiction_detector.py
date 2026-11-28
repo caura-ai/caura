@@ -152,6 +152,30 @@ def _parse_dt(value) -> datetime | None:
         return None
 
 
+def _same_source_snapshot(a: dict, b: dict) -> bool:
+    """An imported document's chunks are evidence from one point in time."""
+    source = a.get("source_uri")
+    if not source or source != b.get("source_uri"):
+        return False
+    a_metadata = a.get("metadata_") or a.get("metadata") or {}
+    b_metadata = b.get("metadata_") or b.get("metadata") or {}
+    document = a_metadata.get("doc_id")
+    captured_at = _parse_dt(a_metadata.get("doc_timestamp"))
+    a_chunk = a_metadata.get("chunk")
+    b_chunk = b_metadata.get("chunk")
+    return (
+        bool(document)
+        and document == b_metadata.get("doc_id")
+        and captured_at is not None
+        and captured_at == _parse_dt(b_metadata.get("doc_timestamp"))
+        and not a_metadata.get("parent_memory_id")
+        and not b_metadata.get("parent_memory_id")
+        and type(a_chunk) is int
+        and type(b_chunk) is int
+        and a_chunk != b_chunk
+    )
+
+
 def _pick_older(a: dict, b: dict) -> dict:
     """Return whichever of ``a`` or ``b`` was created first.
 
@@ -573,6 +597,7 @@ async def _rdf_conflict_pass(
             visibility=new_memory.get("visibility", "scope_team"),
             agent_id=new_memory.get("agent_id"),
         )
+        rdf_conflicts = [row for row in rdf_conflicts if not _same_source_snapshot(new_memory, row)]
         # Each author's trust, for the gate below: one read per author.
         if rdf_conflicts:
             by_author = await _trust_by_author(sc, tenant_id, new_memory, rdf_conflicts)
@@ -1159,6 +1184,8 @@ async def _detect(
                 "agent_id": new_memory.get("agent_id"),
             }
         )
+        # Ingest order within a snapshot does not establish a newer version.
+        candidates = [row for row in candidates if not _same_source_snapshot(new_memory, row)]
         # CAURA-132 diag — Path A semantic invocation + candidate count.
         # Symmetric to PATH_C_DETECTION entry log; lets us tell apart
         # "Path A ran but found no semantic candidates" from "Path A
@@ -3754,6 +3781,7 @@ async def detect_contradictions_by_entities_async(
             )
             failure, failure_tb = exc, traceback.format_exc()
             return
+        candidates = [row for row in candidates if not _same_source_snapshot(new_memory, row)]
         n_candidates = len(candidates) if candidates else 0
         # CAURA-132 diag — surface Path C invocation + initial candidate
         # count. The wet-test miss class (links=2/2, no contradiction)

@@ -251,6 +251,62 @@ async def _run_path_c(
     return _normalize(sc)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["rdf", "semantic", "entity"])
+@pytest.mark.parametrize("same_snapshot", [True, False])
+async def test_contradiction_keeps_chunks_of_one_source_snapshot(path, same_snapshot):
+    from core_api.services import contradiction_detector as detector
+
+    sc = _sc_for_path_c(cand_status="active", overlap=True, new_supersedes=None)
+    new = await sc.get_memory(NEW_ID, "t1")
+    old = await sc.get_memory(CAND_ID, "t1")
+    for row, chunk, timestamp in (
+        (new, 1, "2026-04-29T12:00:00Z"),
+        (
+            old,
+            0,
+            "2026-04-29T12:00:00+00:00" if same_snapshot else "2026-04-28T12:00:00Z",
+        ),
+    ):
+        row.update(
+            source_uri="archive://transcripts/meeting",
+            metadata_={"doc_id": "meeting", "chunk": chunk, "doc_timestamp": timestamp},
+        )
+    if path == "rdf":
+        sc.find_rdf_conflicts.return_value = [old]
+    if path == "semantic":
+        sc.find_similar_candidates.return_value = [old]
+
+    with (
+        patch.object(detector, "get_storage_client", return_value=sc),
+        patch.object(
+            detector,
+            "resolve_config",
+            new_callable=AsyncMock,
+            return_value=None,
+            create=True,
+        ),
+        patch.object(
+            detector,
+            "_llm_contradiction_check",
+            new_callable=AsyncMock,
+            return_value=(True, 0.9),
+        ),
+        patch.object(
+            detector,
+            "_llm_entity_aware_contradiction_check",
+            new_callable=AsyncMock,
+            return_value=(True, 0.9),
+        ),
+    ):
+        if path == "entity":
+            await _invoke_path_c(NEW_ID)
+        else:
+            await _invoke_path_a(new)
+
+    assert bool(_normalize(sc)) is not same_snapshot
+
+
 # name -> async factory
 SCENARIOS = {
     "path_a_rdf_cand_older": lambda: _run_path_a_rdf(cand_older=True),
