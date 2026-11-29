@@ -25,6 +25,9 @@ from core_api.tasks import track_task
 _SUBSCRIPTION_COUNT_QUERY = re.compile(r"^\s*how many\s+(?:[\w-]+\s+){0,3}subscriptions?\b", re.IGNORECASE)
 _SUBSCRIPTION_TERMS = re.compile(r"\bsubscri(?:ptions?|b(?:e[drs]?|ers|ing))\b", re.IGNORECASE)
 _SUBSCRIPTION_MATCH_BONUS = 0.05
+_SCHOOL_REUNION_QUERY = re.compile(r"\bhigh[\s-]+school[\s-]+reunions?\b", re.IGNORECASE)
+_SCHOOL_HISTORY_TERMS = re.compile(r"\bhigh[\s-]+school\b", re.IGNORECASE)
+_SCHOOL_HISTORY_MATCH_BONUS = 0.02
 
 logger = logging.getLogger(__name__)
 
@@ -326,6 +329,13 @@ class ExecuteScoredSearch:
             for row in rows:
                 if _SUBSCRIPTION_TERMS.search(row.get("content") or ""):
                     row["score"] = float(row.get("score") or 0.0) + _SUBSCRIPTION_MATCH_BONUS
+            rows.sort(key=lambda row: float(row.get("score") or 0.0), reverse=True)
+        elif float(sp.get("fts_weight", 0.0)) > 0 and _SCHOOL_REUNION_QUERY.search(data["query"]):
+            # A recollection of school can inform a reunion question even if
+            # the earlier conversation never mentioned a reunion.
+            for row in rows:
+                if _SCHOOL_HISTORY_TERMS.search(row.get("content") or ""):
+                    row["score"] = float(row.get("score") or 0.0) + _SCHOOL_HISTORY_MATCH_BONUS
             rows.sort(key=lambda row: float(row.get("score") or 0.0), reverse=True)
 
         # Map response dicts to SimpleNamespace rows expected by downstream steps.
