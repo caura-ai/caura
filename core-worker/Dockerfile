@@ -9,7 +9,7 @@
 # lands in the image. Runtime activation is further gated by
 # docker-entrypoint.sh on DD_API_KEY.
 ARG DD_APM_ENABLED=false
-FROM datadog/serverless-init:1@sha256:b3e42ded76db9c506973132bac1f4af9db073215ba252b6fddd533f0977f5ab5 AS dd-bin
+FROM datadog/serverless-init:1@sha256:2071424e9bfec71b45af61c44d88a1315f6d0363920c82219086b4414c652b1a AS dd-bin
 # python:3.12-slim (3.12.15 on 2026-10-07) and uv are pinned by digest, as their
 # tags move (L-67); Dependabot's docker updates propose each new digest.
 FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS dd-apm-true
