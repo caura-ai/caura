@@ -617,3 +617,106 @@ async def test_replay_pool_keeps_capacity_for_cold_tenants(monkeypatch, per_tena
         task.cancel()
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+# ---------------------------------------------------------------------------
+# A slow retry save is waited for, not reported lost.
+#
+# ``defer_work`` used to bound the save with ``asyncio.wait_for(..., 2)``. On
+# timeout it logged "could not be persisted", while the storage client's
+# shielded request carried on and was stored. These drive the real
+# ``CoreStorageClient`` over a mock transport so that shielding is in play.
+# ---------------------------------------------------------------------------
+
+
+def _storage_answering_after(delay: float, received: list[str]):
+    import httpx
+
+    from core_api.clients.storage_client import CoreStorageClient
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(delay)
+        received.append(request.url.path)
+        return httpx.Response(200, json={"queued": True})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return CoreStorageClient(base_url="http://storage.test", http=http, read_http=http)
+
+
+def _records(caplog, message: str):
+    return [r for r in caplog.records if r.getMessage() == message]
+
+
+async def test_a_slow_retry_save_is_not_reported_lost(caplog, monkeypatch):
+    from core_api.tasks import wait_for_tracked_tasks
+
+    # Longer than the old fixed 2 s bound, so the old code times out here.
+    received: list[str] = []
+    sc = _storage_answering_after(2.2, received)
+    monkeypatch.setattr(replay, "_SAVE_WAIT_SECONDS", 0.05, raising=False)
+    caplog.set_level("INFO", logger="core_api.services.background_retry")
+
+    await replay.defer_work(
+        sc,
+        "tenant-a",
+        uuid4(),
+        "extraction",
+        BackgroundWorkDeferred("tenant_slots_busy"),
+    )
+    assert not _records(caplog, "background retry could not be persisted")
+    await wait_for_tracked_tasks()
+
+    assert received == ["/api/v1/storage/background-work/defer"]
+    assert not _records(caplog, "background retry could not be persisted")
+    [queued] = _records(caplog, "background work queued for retry")
+    assert queued.elapsed_ms >= 2000
+
+
+async def test_a_failed_retry_save_names_the_error_class(caplog):
+    import httpx
+
+    sc = MagicMock()
+    sc.defer_background_work = AsyncMock(
+        side_effect=httpx.ConnectError("synthetic detail to withhold")
+    )
+    await replay.defer_work(
+        sc,
+        "tenant-a",
+        uuid4(),
+        "extraction",
+        BackgroundWorkDeferred("budget_exhausted"),
+    )
+    [lost] = _records(caplog, "background retry could not be persisted")
+    assert lost.reason == "retry_unavailable"
+    assert lost.error_type == "ConnectError"
+    assert "synthetic detail to withhold" not in caplog.text
+
+
+async def test_a_retry_save_cancelled_at_shutdown_is_reported(caplog, monkeypatch):
+    from core_api import tasks
+
+    entered = asyncio.Event()
+
+    async def never_answers(_payload):
+        entered.set()
+        await asyncio.Event().wait()
+
+    sc = MagicMock()
+    sc.defer_background_work = never_answers
+    monkeypatch.setattr(replay, "_SAVE_WAIT_SECONDS", 0.05, raising=False)
+
+    await replay.defer_work(
+        sc,
+        "tenant-a",
+        uuid4(),
+        "extraction",
+        BackgroundWorkDeferred("budget_exhausted"),
+    )
+    await asyncio.wait_for(entered.wait(), 1)
+    [save] = [t for t in tasks._background_tasks if not t.done()]
+    save.cancel()
+    await asyncio.gather(save, return_exceptions=True)
+
+    assert save.cancelled()
+    [lost] = _records(caplog, "background retry could not be persisted")
+    assert lost.error_type == "CancelledError"
