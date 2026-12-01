@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import UUID
@@ -11,8 +12,13 @@ from uuid import UUID
 from common.background_work import BackgroundWorkDeferred
 from core_api.clients.storage_client import get_storage_client
 from core_api.config import settings
+from core_api.tasks import track_task
 
 logger = logging.getLogger(__name__)
+
+# How long ``defer_work``'s caller waits for the retry reference to be saved.
+# The save itself is not bounded by this: see ``defer_work``.
+_SAVE_WAIT_SECONDS = 2
 
 
 @dataclass
@@ -34,40 +40,64 @@ async def defer_work(sc, tenant_id: str, memory_id, kind: str, exc: BackgroundWo
         # The claim already is durable. Finish reschedules this generation with
         # its admission delay; another upsert here would invalidate the claim.
         return
+    # The caller waits at most _SAVE_WAIT_SECONDS, and the save is never
+    # cancelled at that point. A save still running then finishes as a tracked
+    # task and logs its own outcome.
+    #
+    # It used to be ``asyncio.wait_for(..., timeout=2)``. On timeout that logged
+    # "could not be persisted", but the storage client shields its requests
+    # from cancellation (``_cancel_safe``), so the request carried on and was
+    # usually stored a moment later. A request that then failed was reported
+    # only at DEBUG. In staging's nightly load test of 2026-12-01, each of the
+    # nine such errors came about 2 s after a jump in storage requests in
+    # flight, and storage answered every defer it received with 200: retries
+    # reported as lost had, in all likelihood, been saved.
+    save = track_task(_persist_retry(sc, tenant_id, memory_id, kind, exc))
+    await asyncio.wait({save}, timeout=_SAVE_WAIT_SECONDS)
+
+
+async def _persist_retry(sc, tenant_id: str, memory_id, kind: str, exc: BackgroundWorkDeferred) -> None:
+    """Save the retry reference and log what actually happened to it."""
+    started = time.monotonic()
     try:
-        result = await asyncio.wait_for(
-            sc.defer_background_work(
-                {
-                    "tenant_id": tenant_id,
-                    "memory_id": str(memory_id),
-                    "kind": kind,
-                    "retry_after_seconds": exc.retry_after_seconds,
-                }
-            ),
-            timeout=2,
+        result = await sc.defer_background_work(
+            {
+                "tenant_id": tenant_id,
+                "memory_id": str(memory_id),
+                "kind": kind,
+                "retry_after_seconds": exc.retry_after_seconds,
+            }
         )
         if not isinstance(result, dict) or result.get("queued") is not True:
             raise RuntimeError("retry was not acknowledged")
-        logger.info(
-            "background work queued for retry",
-            extra={
-                "tenant_id": tenant_id,
-                "kind": kind,
-                "reason": exc.reason,
-                "retry_after_seconds": exc.retry_after_seconds,
-            },
-        )
-    except Exception:
+    except BaseException as error:
         # A committed foreground write stays successful. This lost retry is
-        # explicit and contains no content/traceback; provider work stays closed.
+        # explicit and contains no content or traceback, only the error's class;
+        # provider work stays closed. BaseException so that a save cancelled at
+        # shutdown is reported too, then re-raised.
         logger.error(
             "background retry could not be persisted",
             extra={
                 "tenant_id": tenant_id,
                 "kind": kind,
                 "reason": "retry_unavailable",
+                "error_type": type(error).__name__,
+                "elapsed_ms": round((time.monotonic() - started) * 1000),
             },
         )
+        if not isinstance(error, Exception):
+            raise
+        return
+    logger.info(
+        "background work queued for retry",
+        extra={
+            "tenant_id": tenant_id,
+            "kind": kind,
+            "reason": exc.reason,
+            "retry_after_seconds": exc.retry_after_seconds,
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+        },
+    )
 
 
 async def retry_one(work: dict) -> None:
