@@ -982,6 +982,13 @@ def _entity_compatible_groups(cluster_ids: list[UUID], names: dict[UUID, str]) -
 # author and never becomes part of a shared crystal.
 _CRYSTALLIZER_SHARED_VISIBILITIES = ("scope_team", "scope_org")
 
+# Above this many rows, a fleet's dedup candidates find their neighbours
+# through ``ix_memories_embedding_hnsw`` rather than by scoring every row of
+# the fleet. Scoring costs ~10µs a row, so a fleet this size costs ~20ms a
+# candidate and a 500-row batch stays well inside its statement timeout. See
+# ``memory_find_near_duplicate_pairs``.
+_DEDUP_EXACT_FLEET_MAX_ROWS = 2000
+
 
 # The rows Forge may distil into skill candidates, which any credential of the
 # tenant can read: shared, not deleted, not held for review. Not the live-status
@@ -7155,28 +7162,45 @@ class PostgresService:
                 )
             cand_scope, params = _scope_sql(tenant_id, fleet_id)
             nb_scope, _ = _scope_sql(tenant_id, fleet_id, table="n")
+            nb_tenant, _ = _scope_sql(tenant_id, None, table="n")
+            fleet_rows_scope, _ = _scope_sql(tenant_id, None, table="s")
             # The threshold applies to each candidate's nearest neighbours,
             # outside the scan: Postgres never pushes a WHERE into a subquery
             # with a LIMIT. See ``_scan_past_other_tenants``.
             #
-            # The neighbours come from two branches, one per kind of candidate
-            # fleet, and only one can return rows: ``n.fleet_id = c.fleet_id``
-            # matches nothing for a NULL fleet, and the NULL branch is gated on
-            # ``c.fleet_id IS NULL``. Each branch's fleet match is then a plain
-            # index condition on ``ix_memories_tenant_fleet``. The single
-            # ``n.fleet_id IS NOT DISTINCT FROM c.fleet_id`` this replaces is not
-            # indexable, and an ``OR`` of the two arms stays a filter under a
-            # plain index scan. So the nightly sweep, which passes no fleet, read
-            # every live shared row of the tenant for each candidate and dropped
-            # the other fleets' rows afterwards: ~0.57s per candidate on a
-            # 231k-row prod tenant, and a 500-row batch outran its statement
-            # timeout.
-            nb_live = f"""{nb_scope}
+            # The neighbours come from three branches, and each candidate runs
+            # exactly one: each is gated on the candidate alone, so Postgres
+            # checks the gate once per candidate and skips the other two.
+            #
+            # * A fleet of up to ``_DEDUP_EXACT_FLEET_MAX_ROWS`` rows scores the
+            #   whole fleet. ``n.fleet_id = c.fleet_id`` is an index condition
+            #   on ``ix_memories_tenant_fleet``; the ``IS NOT DISTINCT FROM`` it
+            #   replaced was not, and read every live shared row of the tenant
+            #   for each candidate (~0.57s on a 231k-row prod tenant).
+            # * A larger fleet walks ``ix_memories_embedding_hnsw`` nearest
+            #   first. Scoring the whole fleet costs ~10µs a row: 1.15s a
+            #   candidate in a 91k-row prod fleet, so a 500-row batch outran its
+            #   statement timeout and the sweep checked 225 rows a night. Through
+            #   the index the same candidates took 2.5ms and found the same 11
+            #   pairs (2026-12-01). The planner can't tell which fleet a
+            #   candidate is in, so it costs every fleet as an average one (59
+            #   rows) and would pick the fleet index here too. ``n.fleet_id ||
+            #   ''`` keeps that index from serving the match. The scope is the
+            #   tenant alone for the same reason: a caller's fleet is the
+            #   candidate's fleet anyway.
+            # * No fleet: ``n.fleet_id IS NULL``.
+            #
+            # ``large_fleets`` counts each candidate fleet's rows, up to one
+            # past the limit, from ``ix_memories_tenant_fleet``: every row, as
+            # the exact branch reads them, not only the live shared ones.
+            nb_filters = """
                               AND n.embedding IS NOT NULL
                               AND n.deleted_at IS NULL
                               AND n.status = ANY(:live_statuses)
                               AND n.visibility = ANY(:shared_visibilities)
                               AND n.id != c.id"""
+            nb_live = nb_scope + nb_filters
+            nb_live_any_fleet = nb_tenant + nb_filters
             await _scan_past_other_tenants(session)
             result = await session.execute(
                 text(f"""
@@ -7191,11 +7215,26 @@ class PostgresService:
                       AND m.last_dedup_checked_at IS NULL
                     ORDER BY m.created_at DESC, m.id DESC
                     LIMIT :batch_size OFFSET :batch_offset
+                ),
+                large_fleets AS (
+                    SELECT f.fleet_id
+                    FROM (SELECT DISTINCT fleet_id FROM candidates WHERE fleet_id IS NOT NULL) f
+                    WHERE (
+                        SELECT count(*)
+                        FROM (
+                            SELECT 1
+                            FROM memories s
+                            WHERE {fleet_rows_scope}
+                              AND s.fleet_id = f.fleet_id
+                            LIMIT :exact_fleet_max_rows + 1
+                        ) fleet_rows
+                    ) > :exact_fleet_max_rows
                 )
                 SELECT c.id AS candidate_id,
                        nb.id AS neighbor_id,
                        nb.similarity AS similarity
                 FROM candidates c
+                LEFT JOIN large_fleets lf ON lf.fleet_id = c.fleet_id
                 LEFT JOIN LATERAL (
                     SELECT nearest.id, nearest.similarity
                     FROM (
@@ -7204,7 +7243,19 @@ class PostgresService:
                                    1 - (n.embedding <=> c.embedding) AS similarity
                             FROM memories n
                             WHERE {nb_live}
+                              AND lf.fleet_id IS NULL
                               AND n.fleet_id = c.fleet_id
+                            ORDER BY n.embedding <=> c.embedding
+                            LIMIT :k
+                        )
+                        UNION ALL
+                        (
+                            SELECT n.id AS id,
+                                   1 - (n.embedding <=> c.embedding) AS similarity
+                            FROM memories n
+                            WHERE {nb_live_any_fleet}
+                              AND lf.fleet_id IS NOT NULL
+                              AND (n.fleet_id || '') = c.fleet_id
                             ORDER BY n.embedding <=> c.embedding
                             LIMIT :k
                         )
@@ -7230,6 +7281,7 @@ class PostgresService:
                     "batch_offset": offset,
                     "threshold": threshold,
                     "k": neighbor_limit,
+                    "exact_fleet_max_rows": _DEDUP_EXACT_FLEET_MAX_ROWS,
                     "live_statuses": list(LIVE_MEMORY_STATUSES),
                     "shared_visibilities": list(_CRYSTALLIZER_SHARED_VISIBILITIES),
                 },
