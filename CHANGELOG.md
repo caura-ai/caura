@@ -10,6 +10,13 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [3.56.10](https://github.com/caura-ai/caura/compare/backend-v3.56.9...backend-v3.56.10) (2026-12-02)
+
+
+### Bug Fixes
+
+* **core-api:** record every cross-tenant content read in the audit log ([#2546](https://github.com/caura-ai/caura/issues/2546)) ([63e8a97](https://github.com/caura-ai/caura/commit/63e8a97825848bea8d3d74853493e6884053cc66))
+
 ## [3.56.9](https://github.com/caura-ai/caura/compare/backend-v3.56.8...backend-v3.56.9) (2026-12-02)
 
 
