@@ -4,6 +4,13 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [2.29.2](https://github.com/caura-ai/caura/compare/plugin-v2.29.1...plugin-v2.29.2) (2026-12-02)
+
+
+### Dependencies
+
+* **plugin:** bump @types/node from 26.6.6 to 26.6.11 in /plugin in the npm-minor-patch group ([#2529](https://github.com/caura-ai/caura/issues/2529)) ([118f161](https://github.com/caura-ai/caura/commit/118f161766474bf74e92c92d96c820f6632421e8))
+
 ## [2.29.1](https://github.com/caura-ai/caura/compare/plugin-v2.29.0...plugin-v2.29.1) (2026-11-26)
 
 
