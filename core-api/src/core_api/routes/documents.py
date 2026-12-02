@@ -43,7 +43,12 @@ from core_api.services.agent_service import (
     enforce_document_overwrite,
     enforce_fleet_write,
 )
-from core_api.services.audit_service import log_action, log_cross_tenant_read
+from core_api.services.audit_service import (
+    log_action,
+    log_cross_tenant_read,
+    log_pinned_cross_tenant_read,
+    log_widened_cross_tenant_read,
+)
 from core_api.services.interview_cursor_access import (
     cursor_read_access,
     visible_cursor_search_rows,
@@ -809,6 +814,8 @@ async def list_collections(
         readable_tenant_ids=(auth.readable_tenant_ids if auth.is_cross_tenant_read else None),
     )
     collections = visible_document_collections(result.get("collections", []))
+    # Rows merge by collection name across tenants, so there is no per-tenant count.
+    await log_widened_cross_tenant_read(auth, surface="rest_documents_collections")
     return JSONResponse({"collections": collections, "count": len(collections)})
 
 
@@ -845,6 +852,7 @@ async def get_document(
         raise HTTPException(status_code=404, detail="Document not found")
     if access:
         access.require(doc)
+    await log_pinned_cross_tenant_read(auth, tenant_id, surface="rest_document_get", result_count=1)
     return _dict_to_out(doc)
 
 
@@ -880,7 +888,11 @@ async def query_documents(
         }
     )
 
-    return [_dict_to_out(d) for d in docs if access is None or access.allows(d)]
+    served = [_dict_to_out(d) for d in docs if access is None or access.allows(d)]
+    await log_pinned_cross_tenant_read(
+        auth, body.tenant_id, surface="rest_documents_query", result_count=len(served)
+    )
+    return served
 
 
 @router.post("/skills/installable", responses={200: {"model": DeliveryManifest}})
@@ -926,7 +938,11 @@ async def list_documents(
         docs = await sc.list_documents(
             tenant_id=tenant_id, collection=collection, fleet_id=fleet_id, limit=limit, offset=offset
         )
-    return [_dict_to_out(d) for d in docs if access is None or access.allows(d)]
+    served = [_dict_to_out(d) for d in docs if access is None or access.allows(d)]
+    await log_pinned_cross_tenant_read(
+        auth, tenant_id, surface="rest_documents_list", result_count=len(served)
+    )
+    return served
 
 
 @router.delete("/documents/{doc_id:path}", status_code=204)

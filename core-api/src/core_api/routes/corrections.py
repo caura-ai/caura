@@ -32,6 +32,7 @@ from core_api.auth import AuthContext, get_auth_context
 from core_api.clients.storage_client import get_storage_client
 from core_api.errors import AUTH_AGENT_CREDENTIAL_FORBIDDEN, AUTH_AGENT_IDENTITY_MISMATCH, coded_detail
 from core_api.services.agent_service import authorize_memory_access, enforce_send_correction
+from core_api.services.audit_service import log_pinned_cross_tenant_read
 from core_api.services.correction_recipients import redact_for_caller
 from core_api.services.correction_sender import confirm_as_agent, refresh_correction, send_correction
 from core_api.services.verification import verifier_id
@@ -71,6 +72,7 @@ async def get_correction(
     if correction is None or not await _readable_memory(correction["memory_id"], tenant_id, auth):
         raise HTTPException(status_code=404, detail="Correction not found")
     correction = await refresh_correction(tenant_id, correction)
+    await log_pinned_cross_tenant_read(auth, tenant_id, surface="rest_correction_get", result_count=1)
     return redact_for_caller(correction, agent_id=auth.agent_id, is_person=auth.is_person)
 
 
@@ -162,6 +164,9 @@ async def list_memory_corrections(
     if not await _readable_memory(str(memory_id), tenant_id, auth):
         raise HTTPException(status_code=404, detail="Memory not found")
     corrections = await get_storage_client().list_memory_corrections(tenant_id, str(memory_id), limit=limit)
+    await log_pinned_cross_tenant_read(
+        auth, tenant_id, surface="rest_memory_corrections", result_count=len(corrections)
+    )
     return {
         "memory_id": str(memory_id),
         "corrections": [

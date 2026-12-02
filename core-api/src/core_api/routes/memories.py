@@ -115,7 +115,13 @@ from core_api.services.agent_service import (
     resolve_read_fleet_gate,
     resolve_write_agent,
 )
-from core_api.services.audit_service import log_action, log_cross_tenant_read
+from core_api.services.audit_service import (
+    log_action,
+    log_cross_tenant_read,
+    log_pinned_cross_tenant_read,
+    log_widened_cross_tenant_read,
+    rows_per_tenant,
+)
 from core_api.services.caller_identity import enforce_named_agent_ownership, missing_agent_id_error
 from core_api.services.correction_notices import finish_notices, start_notices
 from core_api.services.ingest_service import (
@@ -736,6 +742,11 @@ async def list_memories(
             surface="rest_memories_list",
             result_count_by_tenant=counts,
         )
+    if tenant_id_explicit:
+        # A list pinned to a sibling tenant reads that tenant alone.
+        await log_pinned_cross_tenant_read(
+            auth, tenant_id, surface="rest_memories_list", result_count=len(items)
+        )
 
     return PaginatedMemoryResponse(items=items, next_cursor=next_cursor)
 
@@ -842,6 +853,8 @@ async def memory_stats(
     # Type/agent/status breakdown (GROUPING SETS) via core-storage-api. Aggregates
     # across the readable set when the caller has cross-tenant read AND didn't pin
     # tenant_id; pinning to a specific tenant returns just that tenant's stats.
+    # scope='agent' is home-tenant by definition — same rule as the list route.
+    widened = auth.is_cross_tenant_read and not tenant_id_explicit and scope != "agent"
     stats = await get_storage_client().memory_stats_breakdown(
         {
             "tenant_id": tenant_id,
@@ -866,17 +879,20 @@ async def memory_stats(
             # still due to change the store. REST-only; MCP ``caura_stats``
             # keeps its shape.
             "include_pending": True,
-            # scope='agent' is home-tenant by definition — same rule as the list route.
-            "readable_tenant_ids": (
-                auth.readable_tenant_ids
-                if auth.is_cross_tenant_read and not tenant_id_explicit and scope != "agent"
-                else None
-            ),
+            "readable_tenant_ids": auth.readable_tenant_ids if widened else None,
             # M-94: the agent's own private rows are those in its home tenant,
             # which ``tenant_id`` is not on a read pinned to a sibling.
             "caller_tenant_id": auth.tenant_id,
         }
     )
+    if widened:
+        await log_widened_cross_tenant_read(
+            auth, surface="rest_memories_stats", result_count_by_tenant=stats.get("by_tenant")
+        )
+    elif tenant_id_explicit:
+        await log_pinned_cross_tenant_read(
+            auth, tenant_id, surface="rest_memories_stats", result_count=stats.get("total")
+        )
     return await _settle_without_an_embedder(stats, tenant_id)
 
 
@@ -1500,6 +1516,7 @@ async def get_memory(
         "embedding_stats": detail["embedding_stats"],
     }
     [result] = await annotate_memory_receipts([result], authorized_tenant_ids={tenant_id})
+    await log_pinned_cross_tenant_read(auth, tenant_id, surface="rest_memory_get", result_count=1)
     return result
 
 
@@ -1692,6 +1709,10 @@ async def get_contradictions(
     # state — collapse to the single check.
     detection_status = "completed" if contradictions else "pending"
 
+    # The memory itself, plus each linked row whose content preview is served.
+    await log_pinned_cross_tenant_read(
+        auth, tenant_id, surface="rest_memory_contradictions", result_count=1 + len(contradictions)
+    )
     return {
         "memory_id": str(memory_id),
         "status": memory.get("status"),
@@ -3274,6 +3295,11 @@ async def _search_inner(
                     "cancelled": cancelled,
                 },
             )
+    # A cross-tenant credential searches every tenant it can read, whichever
+    # ``tenant_id`` the body names (``readable_tenant_ids`` above).
+    await log_widened_cross_tenant_read(
+        auth, surface="rest_search", result_count_by_tenant=rows_per_tenant(results)
+    )
     # CAURA-723 — after the search, so a successful one pays nothing: the
     # storage probe fires only when ``results`` came back empty, and the
     # deregistered case is answered from ``_agent_reg`` with no query at all.
@@ -3740,6 +3766,10 @@ async def recall_endpoint(
     )
     if _fleetless and memories:
         memories = [hit for hit in memories if readable_without_a_fleet(hit)]
+    # Widened exactly as /search is, so audited the same way.
+    await log_widened_cross_tenant_read(
+        auth, surface="rest_recall", result_count_by_tenant=rows_per_tenant(memories)
+    )
 
     # CAURA-723 — same shape as /search, and before the LLM brief so a
     # misconfigured recall still gets its explanation.

@@ -112,7 +112,7 @@ from core_api.services.agent_service import (
 # The REST read routes (``GET /memories``, ``GET /memories/stats``) call the same
 # shared implementation, so the trust ladder cannot drift between the surfaces.
 from core_api.services.agent_service import resolve_read_fleet_gate as _resolve_read_fleet_gate
-from core_api.services.audit_service import log_action, log_cross_tenant_read
+from core_api.services.audit_service import log_action, log_cross_tenant_read, rows_per_tenant
 from core_api.services.capability_usage import record_usage
 from core_api.services.correction_notices import finish_notices, start_notices
 from core_api.services.correction_sender import compact as compact_correction
@@ -3538,6 +3538,29 @@ def _doc_field(doc: Any, name: str, default: Any = None) -> Any:
     return getattr(doc, name, default)
 
 
+async def _log_widened_doc_read(
+    surface: str,
+    *,
+    tenant_id: str,
+    agent_id: str | None,
+    readable: list[str] | None,
+    rows: list | None = None,
+) -> None:
+    """Audit a ``caura_doc`` read that spans the caller's readable set.
+
+    One event per readable tenant other than home, as ``op=search`` writes it.
+    No-op when ``readable`` is None: a single-tenant credential, or a read the
+    handler kept to the home tenant.
+    """
+    await log_cross_tenant_read(
+        home_tenant_id=tenant_id,
+        home_agent_id=agent_id,
+        source_tenants=[t for t in (readable or []) if t and t != tenant_id],
+        surface=surface,
+        result_count_by_tenant=None if rows is None else rows_per_tenant(rows),
+    )
+
+
 def _skill_hidden_from_agent(doc: Any) -> bool:
     """Whether a fetched row must NOT surface on the agent MCP skill
     surface: a skills-collection row that is not ``active``, in any tenant,
@@ -3685,6 +3708,9 @@ async def caura_doc(
                     rows = [
                         (name, active_count if name == SKILLS_COLLECTION else count) for name, count in rows
                     ]
+                await _log_widened_doc_read(
+                    "caura_doc_list_collections", tenant_id=tenant_id, agent_id=agent_id, readable=readable
+                )
                 return _with_latency(
                     _dumps(
                         {
@@ -4092,6 +4118,9 @@ async def caura_doc(
                 # don't leak the EXISTENCE of an unapproved skill.
                 if _skill_hidden_from_agent(doc):
                     return _with_latency(not_found, t0)
+                await _log_widened_doc_read(
+                    "caura_doc_read", tenant_id=tenant_id, agent_id=agent_id, readable=readable, rows=[doc]
+                )
                 return _with_latency(
                     _dumps(
                         {
@@ -4165,6 +4194,9 @@ async def caura_doc(
                     if not _skill_hidden_from_agent(d) and (cursor_access is None or cursor_access.allows(d))
                 ]
                 items = [{"doc_id": _doc_field(d, "doc_id"), "data": _doc_field(d, "data")} for d in docs]
+                await _log_widened_doc_read(
+                    "caura_doc_query", tenant_id=tenant_id, agent_id=agent_id, readable=readable, rows=docs
+                )
                 return _with_latency(
                     # ``items`` is canonical everywhere (D1); ``results`` stays for
                     # existing callers, as on REST /documents/search (L-108).

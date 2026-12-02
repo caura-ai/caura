@@ -80,7 +80,7 @@ from core_api.errors import (
 )
 from core_api.schemas import STRICT_WRITE_BODY, TenantScopedBody
 from core_api.services.agent_service import enforce_broker_agent_ownership, lookup_agent
-from core_api.services.audit_service import log_action
+from core_api.services.audit_service import log_action, log_pinned_cross_tenant_read
 from core_api.services.keystone_fetches import get_fetch_recorder
 from core_api.services.pii_update_gate import apply_pii_policy_to_fields
 from core_api.services.trust_service import parse_trust_error
@@ -438,6 +438,7 @@ async def list_keystones(
         raise _surface_storage_error(exc) from exc
     if truncated:
         response.headers["X-Truncated"] = "true"
+    await log_pinned_cross_tenant_read(auth, tenant_id, surface="rest_keystones_list", result_count=len(rows))
     await get_fetch_recorder().record(
         storage=sc,
         auth=auth,
