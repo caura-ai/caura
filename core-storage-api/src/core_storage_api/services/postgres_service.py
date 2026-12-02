@@ -989,6 +989,13 @@ _CRYSTALLIZER_SHARED_VISIBILITIES = ("scope_team", "scope_org")
 # ``memory_find_near_duplicate_pairs``.
 _DEDUP_EXACT_FLEET_MAX_ROWS = 2000
 
+# Above this many entities of one type in a tenant, the nightly entity
+# duplicate merge finds an entity's neighbours through
+# ``ix_entities_name_embedding_hnsw`` rather than by scoring every entity of the
+# type. Scoring costs ~7µs a row, so this is ~35ms an entity. See
+# ``entity_resolve_duplicates``.
+_ENTITY_DEDUP_EXACT_GROUP_MAX_ROWS = 5000
+
 
 # The rows Forge may distil into skill candidates, which any credential of the
 # tenant can read: shared, not deleted, not held for review. Not the live-status
@@ -11796,6 +11803,10 @@ class PostgresService:
             for key, value in data.items():
                 if key in _ENTITY_UPDATABLE_FIELDS:
                     setattr(entity, key, value)
+            # A new name, type or name embedding can make a duplicate of an
+            # entity the nightly merge has checked, so it checks it again.
+            if data.keys() & {"canonical_name", "entity_type", "name_embedding"}:
+                entity.dedup_checked_at = None
             await session.flush()
             return entity
 
@@ -13076,13 +13087,16 @@ class PostgresService:
         Returns ``{merge_count, clusters, cluster_errors, merged_entity_ids}``
         mirroring the step's ``StepResult.detail``. Reproduces the "all clusters
         failed → error" branch as ``{"error": ...}`` in the dict (the caller
-        maps it to a FAILED StepResult)."""
+        maps it to a FAILED StepResult). Every answer also carries ``checked``,
+        how many unchecked entities the batch took and stamped; fewer than
+        ``batch_size`` means none are left."""
         fleet_clause = ""
         params: dict = {
             "tenant_id": tenant_id,
             "threshold": threshold,
             "batch_size": batch_size,
             "candidate_limit": candidate_limit,
+            "exact_group_max_rows": _ENTITY_DEDUP_EXACT_GROUP_MAX_ROWS,
         }
         if fleet_id is not None:
             fleet_clause = "AND fleet_id = :fleet_id"
@@ -13094,34 +13108,95 @@ class PostgresService:
         # fleet, so without this its run merged entities of different fleets.
         # Union-find joins only these pairs, so every cluster is one fleet's. A
         # run given a fleet filters the batch, and the pairs follow it.
+        #
+        # The batch is the tenant's unchecked entities, stamped below, so each
+        # run starts past the last (migration 082). It was the first
+        # ``batch_size`` by ``id``, the same ones every night: 100 of one prod
+        # tenant's 409,694 entities.
+        #
+        # Each entity looks at its nearest neighbours of any id. With
+        # ``e.id > b.id`` a pair was found only from its lower-id side, so an
+        # entity checked on an earlier night would never meet a duplicate
+        # written since. Union-find takes a pair found from both sides once.
+        #
+        # Each entity runs one of two branches, gated on the entity alone:
+        #
+        # * Up to ``_ENTITY_DEDUP_EXACT_GROUP_MAX_ROWS`` entities of its type in
+        #   the tenant: score them all, through the ``(tenant_id,
+        #   entity_type)`` prefix of ``uq_entities_tenant_type_name_fleet``.
+        # * More: walk ``ix_entities_name_embedding_hnsw`` nearest first.
+        #   Scoring every entity of the type took 587ms an entity in prod
+        #   (~87k rows each, 2026-12-01); the walk took ~12ms. Of the exact
+        #   scan's 57 pairs it found 54, plus 2 the exact scan did not return:
+        #   entities with more than ``candidate_limit`` neighbours above the
+        #   threshold, ranked differently. The planner costs each lookup at
+        #   about one row, so it takes any btree that can match: ``|| ''``
+        #   keeps the tenant and type out of every btree, and sequential scans
+        #   are off for this statement, the one other path.
+        #
+        # ``large_types`` counts each batch type's entities in the tenant, up
+        # to one past the limit, from the unique index.
         pair_sql = text(f"""
             WITH batch AS (
                 SELECT id, canonical_name, entity_type, fleet_id, name_embedding
                 FROM entities
                 WHERE tenant_id = :tenant_id
                   AND name_embedding IS NOT NULL
+                  AND dedup_checked_at IS NULL
                   {fleet_clause}
                 ORDER BY id
                 LIMIT :batch_size
+            ),
+            large_types AS (
+                SELECT t.entity_type
+                FROM (SELECT DISTINCT entity_type FROM batch) t
+                WHERE (
+                    SELECT count(*)
+                    FROM (
+                        SELECT 1
+                        FROM entities s
+                        WHERE s.tenant_id = :tenant_id
+                          AND s.entity_type = t.entity_type
+                        LIMIT :exact_group_max_rows + 1
+                    ) type_rows
+                ) > :exact_group_max_rows
             )
             SELECT b.id AS id_a, nb.id AS id_b,
                    b.canonical_name AS name_a, nb.canonical_name AS name_b,
                    b.entity_type,
                    nb.sim
             FROM batch b
-            JOIN LATERAL (
+            LEFT JOIN large_types lt ON lt.entity_type = b.entity_type
+            LEFT JOIN LATERAL (
                 SELECT nearest.id, nearest.canonical_name, nearest.sim
                 FROM (
-                    SELECT e.id, e.canonical_name,
-                           1 - (e.name_embedding <=> b.name_embedding) AS sim
-                    FROM entities e
-                    WHERE e.tenant_id = :tenant_id
-                      AND e.name_embedding IS NOT NULL
-                      AND e.id > b.id
-                      AND e.entity_type = b.entity_type
-                      AND e.fleet_id IS NOT DISTINCT FROM b.fleet_id
-                    ORDER BY e.name_embedding <=> b.name_embedding
-                    LIMIT :candidate_limit
+                    (
+                        SELECT e.id, e.canonical_name,
+                               1 - (e.name_embedding <=> b.name_embedding) AS sim
+                        FROM entities e
+                        WHERE e.tenant_id = :tenant_id
+                          AND e.entity_type = b.entity_type
+                          AND lt.entity_type IS NULL
+                          AND e.name_embedding IS NOT NULL
+                          AND e.id != b.id
+                          AND e.fleet_id IS NOT DISTINCT FROM b.fleet_id
+                        ORDER BY e.name_embedding <=> b.name_embedding
+                        LIMIT :candidate_limit
+                    )
+                    UNION ALL
+                    (
+                        SELECT e.id, e.canonical_name,
+                               1 - (e.name_embedding <=> b.name_embedding) AS sim
+                        FROM entities e
+                        WHERE (e.tenant_id || '') = :tenant_id
+                          AND (e.entity_type || '') = b.entity_type
+                          AND lt.entity_type IS NOT NULL
+                          AND e.name_embedding IS NOT NULL
+                          AND e.id != b.id
+                          AND e.fleet_id IS NOT DISTINCT FROM b.fleet_id
+                        ORDER BY e.name_embedding <=> b.name_embedding
+                        LIMIT :candidate_limit
+                    )
                 ) nearest
                 WHERE nearest.sim >= :threshold
             ) nb ON true
@@ -13132,7 +13207,28 @@ class PostgresService:
             # the scan: Postgres never pushes a WHERE into a subquery with a
             # LIMIT. See ``_scan_past_other_tenants``.
             await _scan_past_other_tenants(session)
+            await session.execute(select(func.set_config("enable_seqscan", "off", True)))
             rows = (await session.execute(pair_sql, params)).all()
+            await session.execute(select(func.set_config("enable_seqscan", "on", True)))
+            # Every batch entity yields a row, with NULLs when nothing is near
+            # enough; these are the rows to stamp checked.
+            batch_ids = {r.id_a for r in rows}
+            rows = [r for r in rows if r.id_b is not None]
+
+            async def mark_checked() -> None:
+                # The whole batch, a cluster whose merge failed included: its
+                # pair is found again from the other side while that side is
+                # unchecked, and a cluster that fails every time would
+                # otherwise hold the sweep on one batch. A merged duplicate is
+                # gone and matches nothing.
+                if batch_ids:
+                    await session.execute(
+                        sql_update(Entity)
+                        .where(Entity.tenant_id == tenant_id, Entity.id.in_(batch_ids))
+                        .values(dedup_checked_at=func.now())
+                        .execution_options(synchronize_session=False)
+                    )
+
             # Similarity alone is not identity: 'CAURA-712' / 'CAURA-713',
             # 'v1.0.2' / 'v1.0.3' and 'acme (ohio)' / 'acme (delaware)' embed
             # near-identically. The extraction worker refuses those merges
@@ -13144,16 +13240,19 @@ class PostgresService:
                 names[r.id_b] = r.name_b
             rows = [r for r in rows if same_identifier_signature(r.name_a, r.name_b)]
             if not rows:
+                await mark_checked()
                 # ``skipped`` lets the core-api step reproduce the source's
                 # early ``StepResult(SKIPPED)`` ONLY for the no-pairs case
                 # (the source returns SUCCESS(0) when pairs exist but nothing
-                # merges).
+                # merges). ``checked`` is how many entities this batch took;
+                # fewer than ``batch_size`` means the tenant has none left.
                 return {
                     "skipped": True,
                     "merge_count": 0,
                     "clusters": 0,
                     "cluster_errors": 0,
                     "merged_entity_ids": [],
+                    "checked": len(batch_ids),
                 }
 
             # ── union-find clustering ──────────────────────────────────
@@ -13208,10 +13307,12 @@ class PostgresService:
                 if actual_merges > 0:
                     clusters_processed += 1
 
+            await mark_checked()
             if clusters_processed == 0 and cluster_errors > 0:
                 return {
                     "error": "all clusters failed to merge",
                     "cluster_errors": cluster_errors,
+                    "checked": len(batch_ids),
                 }
 
             return {
@@ -13219,6 +13320,7 @@ class PostgresService:
                 "clusters": clusters_processed,
                 "cluster_errors": cluster_errors,
                 "merged_entity_ids": [str(eid) for eid in merged_ids],
+                "checked": len(batch_ids),
             }
 
     async def _entity_merge_cluster(
