@@ -60,9 +60,6 @@ _WRITE_SQL = re.compile(
     re.I,
 )
 
-# Documents in its own docstring why it must stay on the writer.
-_DOCUMENTED_READ_YOUR_WRITES = {"entity_resolve_duplicates"}
-
 # The per-method caller analysis this file was built to receive, done
 # 2026-09-20 against ``main`` at c02e5783. Each entry is a method that only
 # selects and must STILL open the writer, with the caller that makes it so.
@@ -79,10 +76,6 @@ _MUST_STAY_ON_THE_WRITER = {
         "a memory written moments earlier (two contradicting writes in quick "
         "succession); under lag that row reads as absent and a valid request "
         "is refused with a 422."
-    ),
-    "entity_resolve_duplicates": (
-        "Its own docstring: the merge loop re-reads rows it mutates, inside "
-        "SAVEPOINTs an HTTP boundary cannot express."
     ),
     "document_get_by_pk": (
         "routes/documents.py::upsert_document re-fetches by the returned id "
@@ -246,7 +239,6 @@ def test_the_classifier_agrees_with_methods_that_announce_themselves() -> None:
         if any(verb in name for verb in verbs)
         # ``find_by_supersedes_id`` reads BY a supersedes id; it supersedes nothing.
         and "find_by_supersedes" not in name
-        and name not in _DOCUMENTED_READ_YOUR_WRITES
     )
     assert not mislabelled, f"named like writes, classified as reads: {mislabelled}"
 
@@ -380,8 +372,11 @@ def test_the_writer_session_population_is_pinned() -> None:
     # ``projection_release`` and ``projection_model_save`` update the claim and
     # the model, and ``projection_positions_save`` upserts positions; the model
     # read (``projection_model_get``) and the field page read on the replica.
+    # 155 (pure 61 -> 60): ``entity_resolve_duplicates`` stamps its batch with
+    # ``sql_update`` (migration 082), so it reads as the writer it always was
+    # and needs no ``_MUST_STAY_ON_THE_WRITER`` entry.
     assert len(methods) == 155, f"{len(methods)} methods open a writer session"
-    assert len(pure) == 61, f"{len(pure)} of them show no write marker"
+    assert len(pure) == 60, f"{len(pure)} of them show no write marker"
 
 
 @pytest.mark.parametrize(

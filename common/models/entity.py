@@ -40,6 +40,10 @@ class Entity(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
+    # When the nightly duplicate merge last checked this row; NULL until it
+    # does, and again after a change to the name, type or name embedding.
+    # Migration 082.
+    dedup_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
         # The dedup constraint ``entity_add`` relies on. Created in migration
@@ -63,6 +67,16 @@ class Entity(Base):
             func.lower(text("canonical_name")),
             func.coalesce(text("fleet_id"), ""),
             unique=True,
+        ),
+        # The nightly duplicate merge's batch: a tenant's unchecked rows that
+        # have a name embedding, in ``id`` order. Migration 082.
+        Index(
+            "ix_entities_dedup_unchecked",
+            "tenant_id",
+            "id",
+            postgresql_where=text(
+                "dedup_checked_at IS NULL AND name_embedding IS NOT NULL"
+            ),
         ),
     )
 

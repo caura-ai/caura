@@ -66,6 +66,11 @@ def _capture_pairs_statement(monkeypatch) -> list:
                         captured.append(stmt.bindparams(*binds))
                     return await session.execute(stmt, params, *args, **kwargs)
 
+                def __getattr__(self, name):
+                    # Everything else the caller does, such as a merge's
+                    # ``begin_nested``, goes to the real session.
+                    return getattr(session, name)
+
             yield _Spy()
 
     monkeypatch.setattr(ps, "get_session", _wrapped)
@@ -172,26 +177,28 @@ async def test_each_fleet_runs_the_branch_its_size_calls_for(_ensure_schema, mon
     assert [s["loops"] for s in exact_scans] == [3], plan
 
 
-async def _executed_plan(stmt) -> dict:
+async def _executed_plan(stmt, *, seqscan_off: bool = False) -> dict:
     from core_storage_api.database.init import get_engine
 
     sql = str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
     async with get_engine().connect() as conn:
+        if seqscan_off:
+            await conn.execute(text("SET LOCAL enable_seqscan = off"))
         result = await conn.execute(text(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}"))
         await conn.rollback()
     raw = result.scalar_one()
     return (json.loads(raw) if isinstance(raw, str) else raw)[0]["Plan"]
 
 
-def _neighbour_scans(plan: dict) -> list[dict]:
-    """The scans of ``memories n`` in a neighbour branch, with what they match
+def _neighbour_scans(plan: dict, *, relation: str = "memories", alias_prefix: str = "n") -> list[dict]:
+    """The scans of ``relation`` in a neighbour branch, with what they match
     on and how many candidates ran them."""
     found = []
     stack = [plan]
     while stack:
         node = stack.pop()
         stack.extend(node.get("Plans", []))
-        if node.get("Relation Name") == "memories" and str(node.get("Alias", "")).startswith("n"):
+        if node.get("Relation Name") == relation and str(node.get("Alias", "")).startswith(alias_prefix):
             match = f"{node.get('Index Cond', '')} {node.get('Filter', '')}"
             found.append({"match": match, "loops": node.get("Actual Loops", 0)})
     return found
