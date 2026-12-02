@@ -41,7 +41,7 @@ argon2-cffi>=25.1.0
 cryptography>=50.0.2
 pyotp>=2.12.1
 # Capped as core-operations caps it (L-166).
-cachetools>=7.3.0,<8
+cachetools>=8.0.3,<9
 
 croniter>=6.2.4
 
