@@ -20,6 +20,7 @@ from common.http_retry import CONNECT_PHASE_MAX_ATTEMPTS, with_connect_phase_ret
 from common.settings_version import SETTINGS_CHANGED
 from common.storage_auth import is_storage_shared_secret_rejection
 from common.usage import per_tenant
+from core_api.clients.defer_batch import DeferBatcher
 from core_api.clients.identity_token import evict as _evict_id_token
 from core_api.clients.identity_token import fetch_auth_header
 from core_api.config import settings
@@ -327,6 +328,15 @@ class KeystoneUpsertPayload(TypedDict):
 _client: CoreStorageClient | None = None
 
 
+def _deferral_outcome(outcome: object) -> BaseException | None:
+    """One ``/defer`` answer as a batch outcome: ``None`` if it was saved."""
+    if isinstance(outcome, BaseException):
+        return outcome
+    if isinstance(outcome, dict) and outcome.get("queued") is True:
+        return None
+    return RuntimeError("retry was not acknowledged")
+
+
 def get_storage_client() -> CoreStorageClient:
     """Return the singleton storage client."""
     global _client
@@ -406,6 +416,8 @@ class CoreStorageClient:
         # Anchor fire-and-forget pool-close tasks so they aren't GC'd while
         # pending (Python 3.12+ warns otherwise); discard on completion.
         self._background_tasks: set[asyncio.Task] = set()
+        # Retry references wait here to be saved together; see defer_batch.
+        self._defer_batcher: DeferBatcher | None = None
 
     @staticmethod
     def _make_pool() -> httpx.AsyncClient:
@@ -888,7 +900,57 @@ class CoreStorageClient:
         return await self._post("/background-work/admission", payload)  # type: ignore[return-value]
 
     async def defer_background_work(self, payload: dict) -> dict:
-        return await self._post("/background-work/defer", payload, idempotent=True)  # type: ignore[return-value]
+        """Save one retry reference, in one request with any deferred alongside it.
+
+        Raises this reference's error if it was not saved. See ``defer_batch``.
+        """
+        loop = asyncio.get_running_loop()
+        if self._defer_batcher is None or self._defer_batcher.loop is not loop:
+            self._defer_batcher = DeferBatcher(self._send_deferrals)
+        await self._defer_batcher.submit(payload)
+        return {"queued": True}
+
+    async def _send_deferrals(self, items: list[dict]) -> list[BaseException | None]:
+        # One request per tenant: /defer-batch writes every row under the one
+        # tenant the request names. Each reference gets its own tenant's outcome.
+        by_tenant: dict[str, list[int]] = {}
+        for index, item in enumerate(items):
+            by_tenant.setdefault(item.get("tenant_id"), []).append(index)
+        results = await asyncio.gather(
+            *(
+                self._send_tenant_deferrals(tenant_id, [items[i] for i in indexes])
+                for tenant_id, indexes in by_tenant.items()
+            ),
+            return_exceptions=True,
+        )
+        outcomes: list[BaseException | None] = [None] * len(items)
+        for indexes, result in zip(by_tenant.values(), results, strict=True):
+            for index, outcome in zip(
+                indexes, result if isinstance(result, list) else [result] * len(indexes), strict=True
+            ):
+                outcomes[index] = outcome
+        return outcomes
+
+    async def _send_tenant_deferrals(self, tenant_id: str, items: list[dict]) -> list[BaseException | None]:
+        payload = {
+            "tenant_id": tenant_id,
+            "items": [{key: value for key, value in item.items() if key != "tenant_id"} for item in items],
+        }
+        try:
+            result = await self._post("/background-work/defer-batch", payload, idempotent=True)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            # A writer older than the batch endpoint, as during a rolling
+            # deploy: one request per reference, each with its own outcome.
+            outcomes = await asyncio.gather(
+                *(self._post("/background-work/defer", item, idempotent=True) for item in items),
+                return_exceptions=True,
+            )
+            return [_deferral_outcome(outcome) for outcome in outcomes]
+        if not isinstance(result, dict) or result.get("queued") != len(items):
+            raise RuntimeError("retry batch was not acknowledged")
+        return [None] * len(items)
 
     async def claim_background_work(self, tenant_id: str, *, limit: int = 1) -> list[dict]:
         result = await self._post("/background-work/claim", {"tenant_id": tenant_id, "limit": limit})

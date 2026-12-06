@@ -630,6 +630,8 @@ async def test_replay_pool_keeps_capacity_for_cold_tenants(monkeypatch, per_tena
 
 
 def _storage_answering_after(delay: float, received: list[str]):
+    import json
+
     import httpx
 
     from core_api.clients.storage_client import CoreStorageClient
@@ -637,7 +639,9 @@ def _storage_answering_after(delay: float, received: list[str]):
     async def handler(request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(delay)
         received.append(request.url.path)
-        return httpx.Response(200, json={"queued": True})
+        return httpx.Response(
+            200, json={"queued": len(json.loads(request.content)["items"])}
+        )
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     return CoreStorageClient(base_url="http://storage.test", http=http, read_http=http)
@@ -666,7 +670,7 @@ async def test_a_slow_retry_save_is_not_reported_lost(caplog, monkeypatch):
     assert not _records(caplog, "background retry could not be persisted")
     await wait_for_tracked_tasks()
 
-    assert received == ["/api/v1/storage/background-work/defer"]
+    assert received == ["/api/v1/storage/background-work/defer-batch"]
     assert not _records(caplog, "background retry could not be persisted")
     [queued] = _records(caplog, "background work queued for retry")
     assert queued.elapsed_ms >= 2000

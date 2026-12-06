@@ -115,6 +115,13 @@ operator review. Other deferred work stores only identifiers, operation,
 attempt count and terminal reason;
 retry workers re-read current content and skip deleted, held or suppressed
 sources. A changed retry generation protects new work from an older completion.
+The API saves the retry references a process defers within 50 ms of each
+other together: one `/background-work/defer-batch` request per tenant, at most
+100 references per batch, one batch in flight per process, each request's
+references all stored or none. Without the batches, a
+tenant with a full budget, whose attempts nearly all defer, sent the writer
+one request per reference. A writer that predates the endpoint answers 404,
+and the API then sends one `/defer` per reference instead.
 If a retry reference itself cannot be persisted within two seconds, the service
 logs `retry_unavailable`; the model call remains refused. The memory write is
 not rolled back. On the in-process API path this logged loss needs an operator

@@ -607,3 +607,86 @@ async def test_a_tenant_with_its_allowance_spent_claims_nothing(client, monkeypa
     # Released, but an admitted attempt stays spent for its 60-second window.
     await _post(client, "/release", {"tenant_id": tenant, "attempt_id": attempt})
     assert (await _post(client, "/claim", {"tenant_id": tenant}))["items"] == []
+
+
+async def test_a_batch_stores_each_reference_as_defer_would(client):
+    """``/defer-batch`` is ``/defer`` per item: coalesced rows, the same backoff."""
+    tenant = f"budget-{uuid4()}"
+    items = [
+        {"memory_id": str(uuid4()), "kind": "extraction", "retry_after_seconds": 1},
+        {"memory_id": str(uuid4()), "kind": "contradiction_content"},
+        {"memory_id": str(uuid4()), "kind": "enrichment", "retry_after_seconds": 1},
+    ]
+    assert await _post(client, "/defer-batch", {"tenant_id": tenant, "items": items}) == {"queued": 3}
+    rows = [await _retry_row(tenant, item["memory_id"]) for item in items]
+    assert [(row.kind, row.deferrals, row.attempts) for row in rows] == [
+        ("extraction", 1, 0),
+        ("contradiction_content", 1, 0),
+        ("enrichment", 1, 0),
+    ]
+    # No hint: /defer's default of 60 seconds.
+    assert (rows[1].available_at - rows[1].lease_until).total_seconds() >= 60 - 1
+    low, high = _deferral_band(1)
+    assert low - 1 <= (rows[0].available_at - rows[0].lease_until).total_seconds() <= high + 1
+
+    # The same reference twice in one batch is two deferrals of it, in order.
+    again = {"tenant_id": tenant, "items": [items[0], items[0]]}
+    assert await _post(client, "/defer-batch", again) == {"queued": 2}
+    row = await _retry_row(tenant, items[0]["memory_id"])
+    low, high = _deferral_band(3)
+    assert row.deferrals == 3
+    assert row.generation == rows[0].generation + 2
+    assert low - 1 <= (row.available_at - row.lease_until).total_seconds() <= high + 1
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"tenant_id": "another-tenant", "kind": "extraction"},
+        {"kind": "extraction", "content": "must never enter the retry store"},
+    ],
+)
+async def test_a_batch_with_one_bad_item_stores_nothing(client, item):
+    """An item cannot name its own tenant: every row is the request's tenant's."""
+    tenant, memory = f"budget-{uuid4()}", str(uuid4())
+    response = await client.post(
+        _PREFIX + "/defer-batch",
+        json={
+            "tenant_id": tenant,
+            "items": [{"memory_id": memory, "kind": "extraction"}, {**item, "memory_id": str(uuid4())}],
+        },
+    )
+    assert response.status_code == 422
+    assert "must never enter the retry store" not in response.text
+    assert await _retry_row(tenant, memory) is None
+
+
+@pytest.mark.parametrize("count", [0, 201])
+async def test_a_batch_is_bounded(client, count):
+    items = [{"memory_id": str(uuid4()), "kind": "extraction"} for _ in range(count)]
+    response = await client.post(
+        _PREFIX + "/defer-batch", json={"tenant_id": f"budget-{uuid4()}", "items": items}
+    )
+    assert response.status_code == 422
+
+
+async def test_a_batch_names_its_tenant(client):
+    items = [{"memory_id": str(uuid4()), "kind": "extraction"}]
+    for tenant in (None, "", "   "):
+        body = {"items": items} if tenant is None else {"tenant_id": tenant, "items": items}
+        assert (await client.post(_PREFIX + "/defer-batch", json=body)).status_code == 422
+
+
+async def test_batches_naming_the_same_references_in_opposite_orders_both_land(client):
+    """Unsorted, each batch would hold one row the other waits on: a deadlock."""
+    import asyncio
+
+    tenant = f"budget-{uuid4()}"
+    items = [{"memory_id": str(uuid4()), "kind": "extraction"} for _ in range(20)]
+    responses = await asyncio.gather(
+        client.post(_PREFIX + "/defer-batch", json={"tenant_id": tenant, "items": items}),
+        client.post(_PREFIX + "/defer-batch", json={"tenant_id": tenant, "items": items[::-1]}),
+    )
+    assert [response.status_code for response in responses] == [200, 200], [r.text for r in responses]
+    for item in items:
+        assert (await _retry_row(tenant, item["memory_id"])).deferrals == 2
