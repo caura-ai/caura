@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import UUID
 
-from common.background_work import BackgroundWorkDeferred
+from common.background_work import BackgroundWorkDeferred, asking_storage_for_admission
 from core_api.clients.storage_client import get_storage_client
 from core_api.config import settings
 from core_api.tasks import track_task
@@ -104,7 +104,12 @@ async def retry_one(work: dict) -> None:
     state = _ReplayState((work["tenant_id"], str(work["memory_id"]), work["kind"]))
     token = _replay_state.set(state)
     try:
-        await _retry_one(work, state)
+        # Storage claims work only while the tenant's budget would admit it,
+        # so this item asks storage rather than a refusal this process heard
+        # earlier. Answered from that memory, a burst's replays would defer
+        # again, and back off further, exactly when slots had come free.
+        with asking_storage_for_admission():
+            await _retry_one(work, state)
     finally:
         state.active = False
         _replay_state.reset(token)

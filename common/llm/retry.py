@@ -102,6 +102,17 @@ def _parse_admission(decision: object) -> tuple[str, int] | None:
     return reason, delay
 
 
+def _remembered(decision: object) -> dict:
+    """The log field for a refusal this process remembered instead of asking storage.
+
+    Empty for a refusal storage gave, which logs as it always did. See
+    ``common.background_work`` for the memory.
+    """
+    if isinstance(decision, dict) and decision.get("remembered") is True:
+        return {"remembered": True}
+    return {}
+
+
 def _deferred(scope, reason: str, delay: int, **extra) -> BackgroundWorkDeferred:
     # Never include provider/storage bodies or raw exception tracebacks here.
     logger.info(
@@ -122,6 +133,7 @@ async def _admit_background_attempt() -> dict | None:
     if scope is None or not scope.background:
         return None
     reason, delay = "budget_unavailable", 60
+    extra: dict = {}
     if not scope.tenant_id or not scope.tenant_id.strip():
         reason = "missing_tenant"
     else:
@@ -138,13 +150,14 @@ async def _admit_background_attempt() -> dict | None:
             if refusal is None:
                 return reservation
             reason, delay = refusal
+            extra = _remembered(decision)
         except asyncio.CancelledError:
             await _release_background_reservation(reservation)
             raise
         except Exception:
             await _release_background_reservation(reservation)
             reason, delay = "budget_unavailable", 60
-    raise _deferred(scope, reason, delay) from None
+    raise _deferred(scope, reason, delay, **extra) from None
 
 
 async def require_background_admission() -> None:
@@ -165,15 +178,14 @@ async def require_background_admission() -> None:
     if scope is None or not scope.background or not (scope.tenant_id or "").strip():
         return
     try:
-        refusal = _parse_admission(
-            await asyncio.wait_for(
-                check_background_admission(tenant_id=scope.tenant_id), timeout=2
-            )
+        decision = await asyncio.wait_for(
+            check_background_admission(tenant_id=scope.tenant_id), timeout=2
         )
+        refusal = _parse_admission(decision)
     except Exception:
         return
     if refusal is not None:
-        raise _deferred(scope, *refusal, stage="precheck")
+        raise _deferred(scope, *refusal, stage="precheck", **_remembered(decision))
 
 
 async def _run_reserved_attempt(
