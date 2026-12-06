@@ -91,6 +91,16 @@ attempt remains spent. If release itself is unavailable, or the caller crashes,
 the active slot still expires after 15 minutes. The optional usage-metering
 switch does not disable admission.
 
+Each API and worker process remembers a tenant-wide refusal (a full window or
+busy slots) until the `retry_after_seconds` storage sent with it. Until then it
+answers that tenant's reservations and admission checks itself, without a
+writer request. While a tenant's budget is full nearly every attempt is
+refused, and each one used to cost the writer a request. The memory only ever
+refuses: an admitted call still reserves on the writer. Work the retry loop has
+claimed asks storage regardless, because storage hands work out only while the
+tenant's budget would admit it. Deferrals answered from memory log
+`remembered: true`.
+
 At a full allowance, a busy slot, or unavailable admission, no further
 background call starts. Committed memory writes and accepted interview windows
 stay successful. Interview jobs use separate per-process background tenant
