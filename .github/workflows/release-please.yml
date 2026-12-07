@@ -12,7 +12,8 @@ name: release-please
 # is stored only in the `release-please` environment, whose deployment rule
 # admits the main branch alone, so no other ref's workflow can read it. The
 # minted token is further narrowed to this repository and those three
-# permissions.
+# permissions. dependabot-approve.yml is the one other workflow that mints a
+# token from this key, narrowed to Pull requests alone.
 
 on:
   push:
