@@ -10,6 +10,23 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [3.56.11](https://github.com/caura-ai/caura/compare/backend-v3.56.10...backend-v3.56.11) (2026-12-07)
+
+
+### Bug Fixes
+
+* **background:** remember a full tenant budget instead of asking the writer each attempt ([#2549](https://github.com/caura-ai/caura/issues/2549)) ([e366a41](https://github.com/caura-ai/caura/commit/e366a4182e492e63451d50eefbd8640d83b7d820))
+* **background:** save deferred retry references in batches ([#2550](https://github.com/caura-ai/caura/issues/2550)) ([be5451d](https://github.com/caura-ai/caura/commit/be5451dced7a1e26f3348f9eabc0824b94417716))
+
+
+### Dependencies
+
+* **clients:** bump prettier from 3.10.1 to 3.10.2 in /clients/typescript in the clients-npm-minor-patch group across 1 directory ([#2558](https://github.com/caura-ai/caura/issues/2558)) ([7a8507d](https://github.com/caura-ai/caura/commit/7a8507dc1f62d0eb233be9ff6d206c560c952d95))
+* **docker:** bump python from `5e2bdb1` to `5b5fe80` in /core-api ([#2559](https://github.com/caura-ai/caura/issues/2559)) ([829d2d2](https://github.com/caura-ai/caura/commit/829d2d27ee775ca9a93754725930f076dcc7269f))
+* **docker:** bump python from `5e2bdb1` to `5b5fe80` in /core-operations ([#2560](https://github.com/caura-ai/caura/issues/2560)) ([00f3b54](https://github.com/caura-ai/caura/commit/00f3b54955e71bdddca044b5e75f4036c85e78c2))
+* **docker:** bump python from `5e2bdb1` to `5b5fe80` in /core-storage-api ([#2561](https://github.com/caura-ai/caura/issues/2561)) ([139b563](https://github.com/caura-ai/caura/commit/139b563af7308e7802bd78f4bfd81c9f0826cd99))
+* **docker:** bump python from `5e2bdb1` to `5b5fe80` in /core-worker ([#2562](https://github.com/caura-ai/caura/issues/2562)) ([0d57358](https://github.com/caura-ai/caura/commit/0d57358f5785f4bbe27bd1f63e3fbda8726904f0))
+
 ## [3.56.10](https://github.com/caura-ai/caura/compare/backend-v3.56.9...backend-v3.56.10) (2026-12-02)
 
 
