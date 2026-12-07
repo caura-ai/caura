@@ -31,6 +31,8 @@ from core_storage_api.services.postgres_service import get_session
 router = APIRouter(prefix="/background-work", tags=["BackgroundWork"])
 logger = logging.getLogger(__name__)
 MAX_REPLAY_ATTEMPTS = 8
+# References in one ``/defer-batch`` request. The API sends at most 100.
+MAX_DEFER_BATCH = 200
 
 # Consecutive scheduling deferrals of one item back off from 5s, doubling to a
 # 300s cap. Each delay is drawn from the upper half of its step, so a burst's
@@ -277,12 +279,54 @@ async def release(request: Request) -> dict:
     return {"released": True}
 
 
-class Defer(BaseModel):
+class Deferred(BaseModel):
+    """One retry reference: which work, for which memory, and the caller's hint."""
+
     model_config = ConfigDict(extra="forbid")
-    tenant_id: Tenant
     kind: Kind
     memory_id: UUID
     retry_after_seconds: int = Field(default=60, ge=1, le=3600)
+
+
+class Defer(Deferred):
+    tenant_id: Tenant
+
+
+async def _defer_one(session: AsyncSession, now: datetime, tenant_id: str, body: Deferred) -> None:
+    # One reference per memory/path, not one row per trigger. A generation
+    # prevents completion of an older claim from deleting a newer deferral.
+    reopen = Work.terminal_reason.is_not(None)
+    deferrals = (
+        await session.execute(
+            insert(Work)
+            .values(
+                tenant_id=tenant_id,
+                kind=body.kind,
+                memory_id=body.memory_id,
+                available_at=now,
+                lease_until=now,
+                deferrals=1,
+            )
+            .on_conflict_do_update(
+                index_elements=[Work.tenant_id, Work.kind, Work.memory_id],
+                set_={
+                    "lease_until": now,
+                    "generation": Work.generation + 1,
+                    "terminal_reason": None,
+                    "attempts": case((reopen, 0), else_=Work.attempts),
+                    "deferrals": case((reopen, 1), else_=Work.deferrals + 1),
+                },
+            )
+            .returning(Work.deferrals)
+        )
+    ).scalar_one()
+    # A new trigger for a pending item is another deferral of it: it keeps
+    # the backoff rather than pulling the item back to the caller's hint.
+    await session.execute(
+        update(Work)
+        .where(Work.tenant_id == tenant_id, Work.kind == body.kind, Work.memory_id == body.memory_id)
+        .values(available_at=now + timedelta(seconds=_deferral_delay(deferrals, body.retry_after_seconds)))
+    )
 
 
 @router.post("/defer")
@@ -292,43 +336,39 @@ async def defer(request: Request) -> dict:
     tenant_id = _require(data, "tenant_id")
     async with get_session() as session:
         now = (await session.execute(select(func.clock_timestamp()))).scalar_one()
-        # One reference per memory/path, not one row per trigger. A generation
-        # prevents completion of an older claim from deleting a newer deferral.
-        reopen = Work.terminal_reason.is_not(None)
-        deferrals = (
-            await session.execute(
-                insert(Work)
-                .values(
-                    tenant_id=tenant_id,
-                    kind=body.kind,
-                    memory_id=body.memory_id,
-                    available_at=now,
-                    lease_until=now,
-                    deferrals=1,
-                )
-                .on_conflict_do_update(
-                    index_elements=[Work.tenant_id, Work.kind, Work.memory_id],
-                    set_={
-                        "lease_until": now,
-                        "generation": Work.generation + 1,
-                        "terminal_reason": None,
-                        "attempts": case((reopen, 0), else_=Work.attempts),
-                        "deferrals": case((reopen, 1), else_=Work.deferrals + 1),
-                    },
-                )
-                .returning(Work.deferrals)
-            )
-        ).scalar_one()
-        # A new trigger for a pending item is another deferral of it: it keeps
-        # the backoff rather than pulling the item back to the caller's hint.
-        await session.execute(
-            update(Work)
-            .where(Work.tenant_id == tenant_id, Work.kind == body.kind, Work.memory_id == body.memory_id)
-            .values(
-                available_at=now + timedelta(seconds=_deferral_delay(deferrals, body.retry_after_seconds))
-            )
-        )
+        await _defer_one(session, now, tenant_id, body)
     return {"queued": True}
+
+
+class DeferBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: Tenant
+    items: list[Deferred] = Field(min_length=1, max_length=MAX_DEFER_BATCH)
+
+
+@router.post("/defer-batch")
+async def defer_batch(request: Request) -> dict:
+    """``/defer`` for many of one tenant's references, in one request and one transaction.
+
+    While a tenant's background budget is full, nearly every background
+    attempt is refused and deferred, and one ``/defer`` request each made the
+    deferrals a large share of what the writer served. Each reference is
+    stored exactly as ``/defer`` stores it, so a batch is the same as its
+    items sent one by one. All of them are stored, or none. One tenant per
+    batch, named once, so every row is written under the tenant the request
+    is bound to.
+    """
+    data = await request.json()
+    body = _validated(DeferBatch, data)
+    tenant_id = _require(data, "tenant_id")
+    # One lock order for every batch. Two batches naming the same references
+    # in opposite orders would otherwise each wait on a row the other holds.
+    items = sorted(body.items, key=lambda item: (item.kind, str(item.memory_id)))
+    async with get_session() as session:
+        now = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+        for item in items:
+            await _defer_one(session, now, tenant_id, item)
+    return {"queued": len(items)}
 
 
 class Claim(BaseModel):
