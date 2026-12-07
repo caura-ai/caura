@@ -1,29 +1,47 @@
-# Dependabot config — weekly security and version update PRs.
-# Docs: https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+# Dependabot config — ONE pull request a week for every ecosystem in this repository.
+# Docs: https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference
+#       https://docs.github.com/en/code-security/concepts/supply-chain-security/multi-ecosystem-updates
 #
-# Labels follow .github/labels.yml taxonomy: every PR is `kind/chore` +
-# `dependencies` + the relevant `area/*` so it routes through triage
-# and gets surfaced in release-please's Dependencies section.
+# Every entry below belongs to the `weekly` multi-ecosystem group with the pattern `*`,
+# so a week's updates arrive as a single pull request (decided 2026-12-07).
 #
-# Each ecosystem opens at most TWO PRs per run: one `*-minor-patch` group and one
-# `*-majors` group. Majors stay OUT of the minor/patch group so a breaking bump is never
-# smuggled in with routine ones, but they are batched together rather than one-PR-each —
-# a fleet of individual major PRs was the main source of backlog (15 open bot PRs, 2026-07).
-# The uv services share ONE multi-directory entry for the same reason: four separate
-# entries emitted four near-identical group PRs every week.
-# Mirrors the caura-enterprise grouping strategy.
+# Why one, after the per-ecosystem `*-minor-patch` and `*-majors` groups this replaces:
+# those groups only matched updates that have a semver level. A version-range update or
+# a Docker digest bump has none, so it matched no group and got its own pull request —
+# 54 of the 58 Dependabot PRs here in the 30 days to 2026-12-07 carried one package.
+# Every merge then left the other open PRs behind `main`, and each needed a rebase, a
+# CI run and a fresh approval in turn.
 #
-# No auto-merge workflow here. The minor/patch carve-out was revoked 2026-08-09, and the
-# `*-minor-patch` group names below no longer feed one — every Dependabot PR merges by hand
-# under the normal review gate. The sibling repos' `dependabot-automerge.yml` now only FLAGS
-# a PR as CI-verified; do not port it back here without a new explicit decision.
+# What that costs: major updates ride in the same pull request as routine ones. A
+# breaking major turns the whole PR red until that dependency gets an `ignore` rule
+# below (or `@dependabot ignore` on the PR), after which the rest can merge.
+#
+# `cooldown` on every entry: a release must be 7 days old before it is proposed, so one
+# that is yanked or found malicious in its first week never reaches a pull request.
+# Security updates skip the cooldown, but they are a repository setting that is off
+# here today, so until it is on a fix for a vulnerable dependency also waits its week.
+#
+# In a multi-ecosystem group these keys may ONLY be set on the group, and are a
+# configuration error on an entry: `commit-message`, `milestone`, `target-branch`,
+# `pull-request-branch-name`. `labels` and `assignees` are merged from both levels:
+# the group carries `dependencies` + `kind/chore` (the .github/labels.yml taxonomy)
+# and each entry adds its `area/*`. The `deps` prefix is what puts the PR in
+# release-please's Dependencies section.
+#
+# NOT verified on a live run when this was written (the config is only read from
+# `main`), so check on the first weekly PR: that the `ignore` rules below still hold
+# inside the group, and what the PR title looks like in CHANGELOG.md.
+#
+# No auto-merge workflow here. The minor/patch carve-out was revoked 2026-08-09: every
+# Dependabot PR is merged by a person. The sibling repos' `dependabot-automerge.yml` now
+# only FLAGS a PR as CI-verified; do not port it back here without a new explicit decision.
 #
 # NO entry here sets `versioning-strategy`, and that applies to all of them:
 #   * `increase-if-necessary` is IGNORED for `uv` — verified against a live run on
 #     2026-08-10 (#740, reverted), which still raised floors for releases the ranges
 #     already allowed. GitHub documents `uv` as supporting it, so this is a
 #     dependabot-core gap; re-verify before believing it is fixed.
-#   * On an entry with NO committed lock — the `pip` entry below — it is worse than
+#   * On an entry with NO committed lock — the `pip` entries below — it is worse than
 #     inert: dependabot-core skips the manifest edit when the new version already
 #     satisfies the range and no lockfile exists, leaving nothing to change, so those
 #     updates stop being reported at all.
@@ -31,23 +49,49 @@
 #     Most specs in the uv services are capped, so a real major outside a cap would
 #     vanish silently. This repo is public and those `>=` floors are part of the
 #     contract with OSS consumers, so a raised floor is not purely churn here.
-# Net effect: constraint-widening PRs are a known, accepted cost in this repo.
+# Net effect: constraint-widening updates are a known, accepted cost in this repo.
+#
+# Deliberately NOT covered:
+#   * The Compose files in the root (docker-compose.yml is the OSS quick start). No
+#     entry below reads them: the `docker` ecosystem does not, and there is no
+#     `docker-compose` entry. Their pins are pgvector/pgvector:pg16, where the next tag
+#     up is a PostgreSQL major version that a data directory does not survive without a
+#     migration, redis:7-alpine, which already floats within its major, and an
+#     embeddings image whose tag comes from an environment variable. A `docker-compose`
+#     entry would need an `ignore` rule for each of the first two, and would then
+#     propose nothing.
+#   * The client shim package under clients/. Its one dependency is this repository's
+#     own client, so there is nothing for Dependabot to propose.
 
 version: 2
 
-updates:
-  # --- Python: root requirements.txt ---
-  - package-ecosystem: "pip"
-    directory: "/"
+multi-ecosystem-groups:
+  weekly:
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
     labels:
       - "dependencies"
       - "kind/chore"
-      - "area/infra"
+    assignees:
+      - "erni-a"
     commit-message:
       prefix: "deps"
+
+updates:
+  # --- Python: root requirements.txt, and the pin scripts/evidence_registry.py runs on ---
+  # The second is scripts/requirements-evidence.txt, which CI's "Evidence registry" job
+  # installs from. It needs no rename: the pip ecosystem reads every `.txt` or `.in` file
+  # in a listed directory whose name contains "requirements".
+  - package-ecosystem: "pip"
+    directories:
+      - "/"
+      - "/scripts"
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
+    labels:
+      - "area/infra"
     ignore:
       # python-dateutil 3.x: google-cloud-bigquery, which core-api installs, requires
       # python-dateutil<3.0.0 (3.46.2, its latest on 2026-10-27, still does), so no
@@ -58,19 +102,10 @@ updates:
       # raise this file's cap with theirs.
       - dependency-name: "python-dateutil"
         update-types: ["version-update:semver-major"]
-    groups:
-      pip-minor-patch:
-        update-types: ["minor", "patch"]
-      # Majors batched into one reviewable PR instead of one PR per dependency.
-      pip-majors:
-        update-types: ["major"]
 
   # --- Python (uv): the four core services, ONE entry across all their directories ---
   # uv (not pip): these services install FROZEN from their committed uv.lock, so only the
   # uv ecosystem bumps the lock and pyproject together (pip would leave the lock stale).
-  # ONE entry with `directories` (not four separate entries): four entries emitted four
-  # near-identical `uv-minor-patch` group PRs every week — the single biggest contributor
-  # to the backlog. One entry means one grouped PR spanning whichever services changed.
   - package-ecosystem: "uv"
     directories:
       - "/core-api"
@@ -81,84 +116,56 @@ updates:
     allow:
       - dependency-type: "all"
     # Deliberately no `versioning-strategy` — see the header before adding one.
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
     labels:
-      - "dependencies"
-      - "kind/chore"
       - "area/core-api"
       - "area/core-storage-api"
       - "area/core-worker"
       - "area/core-operations"
-    commit-message:
-      prefix: "deps"
-    groups:
-      uv-minor-patch:
-        update-types: ["minor", "patch"]
-      # Majors batched into one reviewable PR instead of one PR per dependency.
-      uv-majors:
-        update-types: ["major"]
 
   # --- npm: root (Playwright e2e) ---
   - package-ecosystem: "npm"
     directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 3
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
     labels:
-      - "dependencies"
-      - "kind/chore"
       - "area/infra"
-    commit-message:
-      prefix: "deps"
-    groups:
-      npm-minor-patch:
-        update-types: ["minor", "patch"]
-      npm-majors:
-        update-types: ["major"]
 
   # --- npm: plugin ---
   - package-ecosystem: "npm"
     directory: "/plugin"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 3
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
     labels:
-      - "dependencies"
-      - "kind/chore"
       - "area/plugin"
-    commit-message:
-      prefix: "deps(plugin)"
-    groups:
-      npm-minor-patch:
-        update-types: ["minor", "patch"]
-      npm-majors:
-        update-types: ["major"]
 
   # --- Python: published client packages (PyPI) ---
   # These ship inside other people's projects, so they need advisory PRs as much as the
   # services do. One multi-directory entry, as with uv. No lockfiles here — see the header
-  # on why that rules out `versioning-strategy`.
+  # on why that rules out `versioning-strategy`. The four clients/collaboration packages
+  # (caura-bus-*) pin each other by exact version; release-please moves those together.
   - package-ecosystem: "pip"
     directories:
       - "/clients/python"
       - "/clients/caura-meta"
       - "/clients/caura-sdk-meta"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 3
+      - "/clients/collaboration/core"
+      - "/clients/collaboration/mcp"
+      - "/clients/collaboration/adapter-sdk"
+      - "/clients/collaboration/cli"
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
     labels:
-      - "dependencies"
-      - "kind/chore"
       - "area/infra"
-    commit-message:
-      prefix: "deps(clients)"
-    groups:
-      clients-pip-minor-patch:
-        update-types: ["minor", "patch"]
-      clients-pip-majors:
-        update-types: ["major"]
 
   # --- Python: the hash-pinned tools the PyPI publish workflows build with (L-235) ---
   # .github/pypi-build/requirements.txt. Each bump rewrites the hashes, and CI's "PyPI
@@ -166,60 +173,36 @@ updates:
   # new set on that PR.
   - package-ecosystem: "pip"
     directory: "/.github/pypi-build"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 2
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
     labels:
-      - "dependencies"
-      - "kind/chore"
       - "area/infra"
-    commit-message:
-      prefix: "deps(release)"
-    groups:
-      pypi-build-minor-patch:
-        update-types: ["minor", "patch"]
-      pypi-build-majors:
-        update-types: ["major"]
 
   # --- Python: the test runner legacy-name-ratchet.yml installs by hash ---
   # .github/legacy-name-ratchet/requirements.txt. The ratchet runs its own tests under
   # it before judging a pull request, in this repository and in every consumer.
   - package-ecosystem: "pip"
     directory: "/.github/legacy-name-ratchet"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 2
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
     labels:
-      - "dependencies"
-      - "kind/chore"
       - "area/infra"
-    commit-message:
-      prefix: "deps(ci)"
-    groups:
-      legacy-name-ratchet-minor-patch:
-        update-types: ["minor", "patch"]
-      legacy-name-ratchet-majors:
-        update-types: ["major"]
 
   # --- Python: the scanners security-scan.yml runs (L-65) ---
   # .github/security-scan/requirements.txt. A bump's own PR runs the scan with the
   # new version, so a check it adds fires there first.
   - package-ecosystem: "pip"
     directory: "/.github/security-scan"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 2
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
     labels:
-      - "dependencies"
-      - "kind/chore"
       - "area/infra"
-    commit-message:
-      prefix: "deps(ci)"
-    groups:
-      security-scan-minor-patch:
-        update-types: ["minor", "patch"]
-      security-scan-majors:
-        update-types: ["major"]
 
   # --- npm: published client packages ---
   - package-ecosystem: "npm"
@@ -228,67 +211,48 @@ updates:
       - "/clients/npm-caura-client"
       - "/clients/npm-caura-sdk"
       - "/clients/npm-sdk"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 3
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
     labels:
-      - "dependencies"
-      - "kind/chore"
       - "area/infra"
-    commit-message:
-      prefix: "deps(clients)"
-    groups:
-      clients-npm-minor-patch:
-        update-types: ["minor", "patch"]
-      clients-npm-majors:
-        update-types: ["major"]
 
   # --- GitHub Actions ---
   - package-ecosystem: "github-actions"
     directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 3
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
     labels:
-      - "dependencies"
-      - "kind/chore"
       - "area/infra"
-    commit-message:
-      prefix: "deps(actions)"
-    groups:
-      actions:
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
-      # e.g. actions/setup-python 5->7 and release-please-action 4->5 arrived as two
-      # separate PRs; batched they are one review.
-      actions-majors:
-        patterns: ["*"]
-        update-types: ["major"]
 
   # --- Docker ---
-  # The docker ecosystem only scans the directory it is pointed at: `/` covers the compose
-  # files, and the four service Dockerfiles (the images publish-docker.yml ships) each need
-  # their own directory. One multi-directory entry, as with uv, so it stays one grouped PR.
+  # The docker ecosystem only scans the directories it is pointed at, so the four service
+  # Dockerfiles (the images publish-docker.yml ships) each need their own. `/` is not
+  # listed: the root holds no Dockerfile, and this ecosystem does not read Compose files
+  # (see the header). It reads files named Dockerfile or Containerfile, Helm
+  # `values*.yml`, and YAML with a top-level `apiVersion` and `kind`. `/` was listed until
+  # 2026-12-07 on the belief that it covered the Compose files; a listed directory with
+  # nothing to read is skipped without an error, so it never proposed anything. Add `/`
+  # if a Dockerfile lands in the root.
   - package-ecosystem: "docker"
     directories:
-      - "/"
       - "/core-api"
       - "/core-storage-api"
       - "/core-worker"
       - "/core-operations"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 3
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly"
+    cooldown:
+      default-days: 7
     labels:
-      - "dependencies"
-      - "kind/chore"
       - "area/infra"
       - "area/core-api"
       - "area/core-storage-api"
       - "area/core-worker"
       - "area/core-operations"
-    commit-message:
-      prefix: "deps(docker)"
     ignore:
       # Dependabot reads python:3.12-slim -> 3.15-slim as a MINOR update and grouped it
       # with the routine bumps (#1562 and #2105 to 3.14, #2275 to 3.15). A new Python is
@@ -298,8 +262,3 @@ updates:
       # move Python on purpose, with those fixed.
       - dependency-name: "python"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
-    groups:
-      docker-minor-patch:
-        update-types: ["minor", "patch"]
-      docker-majors:
-        update-types: ["major"]
