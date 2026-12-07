@@ -10,6 +10,16 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [3.56.12](https://github.com/caura-ai/caura/compare/backend-v3.56.11...backend-v3.56.12) (2026-12-07)
+
+
+### Dependencies
+
+* **actions:** bump the actions group with 2 updates ([#2557](https://github.com/caura-ai/caura/issues/2557)) ([081981b](https://github.com/caura-ai/caura/commit/081981bafe8bf493b2fc6465ad362265e84f8181))
+* update httpx2 requirement from &lt;3,&gt;=2.16.0 to &gt;=2.17.1,&lt;3 ([#2555](https://github.com/caura-ai/caura/issues/2555)) ([aaf092d](https://github.com/caura-ai/caura/commit/aaf092d1e60bae3f8858bfb6662dd72801cf36b4))
+* update pyotp requirement from &gt;=2.12.1 to &gt;=2.12.4 ([#2554](https://github.com/caura-ai/caura/issues/2554)) ([f1d8d96](https://github.com/caura-ai/caura/commit/f1d8d966fe6dafaae05b97f263aa0a194df9050b))
+* update uvicorn requirement from &lt;1,&gt;=0.54.0 to &gt;=0.55.0,&lt;1 ([#2553](https://github.com/caura-ai/caura/issues/2553)) ([b8abd25](https://github.com/caura-ai/caura/commit/b8abd25fcf247bc33f4ea95dc78006d05cf5f0f4))
+
 ## [3.56.11](https://github.com/caura-ai/caura/compare/backend-v3.56.10...backend-v3.56.11) (2026-12-07)
 
 
