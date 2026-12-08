@@ -93,15 +93,17 @@ updates:
     labels:
       - "area/infra"
     ignore:
-      # python-dateutil 3.x: google-cloud-bigquery, which core-api installs, requires
-      # python-dateutil<3.0.0 (3.46.2, its latest on 2026-10-27, still does), so no
-      # service can lock 3.x. This file's cap must match the services' lowest
-      # (L-166, tests/test_m01_services_are_checked_against_their_locks.py), and with
-      # no lock here Dependabot bumped it alone (#2209). The uv entries below still
-      # propose 3.x for the services once bigquery allows it: then drop this, and
-      # raise this file's cap with theirs.
-      - dependency-name: "python-dateutil"
-        update-types: ["version-update:semver-major"]
+      # Each rule here holds back a major that requirements.txt cannot take yet, and
+      # each has to go when its reason does. requirements.txt's cap must be the
+      # services' lowest (L-166,
+      # tests/test_m01_services_are_checked_against_their_locks.py), so a rule that
+      # outlives its reason turns the weekly pull request red: the uv entries below
+      # raise the services' caps, and requirements.txt stays behind. That happened in
+      # #2571 with a rule for python-dateutil, written when google-cloud-bigquery
+      # required python-dateutil<3; bigquery 3.47.1 allows <5 (on Python 3.11 and later).
+      # When that test fails on a weekly pull request for a package ignored here, the
+      # services have moved: remove the rule.
+      #
       # sentry-sdk 3.x: the /core-api entry below ignores it (the reason is there), so
       # core-api's cap stays <3 and this file's cap has to stay with it (L-166, as
       # above). Without this rule Dependabot raises the cap here alone, as in #2556.
