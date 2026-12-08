@@ -102,6 +102,12 @@ updates:
       # raise this file's cap with theirs.
       - dependency-name: "python-dateutil"
         update-types: ["version-update:semver-major"]
+      # sentry-sdk 3.x: the /core-api entry below ignores it (the reason is there), so
+      # core-api's cap stays <3 and this file's cap has to stay with it (L-166, as
+      # above). Without this rule Dependabot raises the cap here alone, as in #2556.
+      # Drop it together with the /core-api rule, and raise both caps in one change.
+      - dependency-name: "sentry-sdk"
+        update-types: ["version-update:semver-major"]
 
   # --- Python (uv): the four core services, ONE ENTRY EACH ---
   # uv (not pip): these services install FROZEN from their committed uv.lock, so only the
@@ -119,9 +125,21 @@ updates:
   # merge the entries back. Check with:
   #   gh run list --repo caura-ai/caura --event dynamic --limit 40
   #
-  # The four entries differ only in the directory and the label. In all of them:
+  # The four entries differ only in the directory, the label and /core-api's `ignore`.
+  # In all of them:
   #   * `allow` keeps transitive lockfile pins (for example certifi) current too.
   #   * There is deliberately no `versioning-strategy` — see the header before adding one.
+  #
+  # A trap in all four: a dependency that pyproject.toml writes with an extra, such as
+  # `uvicorn[standard]` or `sqlalchemy[asyncio]`. uv.lock names it without the extra, so
+  # Dependabot finds no locked version for it. That is harmless while the newest release
+  # fits the declared range. Once a release passes the cap, Dependabot widens the range
+  # and then discards EVERY change the job found, with one INFO line in the job's log:
+  #   Skipping change to group weekly in directory /<service>: Previous version was not
+  #   provided for: '<name>[<extra>]'
+  # Open upstream as dependabot/dependabot-core#16431. When that line appears, add an
+  # `ignore` rule that keeps the package under its cap, as /core-api does for sentry-sdk,
+  # and move the package by hand.
   - package-ecosystem: "uv"
     directory: "/core-api"
     allow:
@@ -132,6 +150,27 @@ updates:
       default-days: 7
     labels:
       - "area/core-api"
+    ignore:
+      # Both rules are here so that this job ends without an error and keeps what it
+      # found. On 2026-12-07, in the first run after the split, it failed and kept
+      # nothing, and no weekly pull request opened although four other jobs had posted
+      # their changes.
+      #
+      # google-genai 3.x: google-cloud-aiplatform, which this service also installs,
+      # requires google-genai<3.0.0 (2.11.0, its latest on 2026-12-08, still does), so
+      # uv cannot lock 3.x here. Dependabot tries, records the error
+      # `dependency_file_not_resolvable`, and one recorded error fails the job. Drop this
+      # once google-cloud-aiplatform allows google-genai 3. core-worker does not install
+      # google-cloud-aiplatform, so its entry needs no such rule.
+      - dependency-name: "google-genai"
+        update-types: ["version-update:semver-major"]
+      # sentry-sdk 3.x: move to it by hand. This is the trap described above the four
+      # entries: `sentry-sdk[fastapi]` is capped <3 and 3.0.2 is out. The rule names the
+      # package without the extra because Dependabot strips extras before it matches a
+      # rule. The root pip entry ignores it too, to keep requirements.txt on the same
+      # cap. Drop both rules once pyproject.toml and uv.lock are on 3.x.
+      - dependency-name: "sentry-sdk"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "uv"
     directory: "/core-storage-api"
