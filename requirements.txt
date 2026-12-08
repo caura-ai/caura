@@ -15,12 +15,18 @@ alembic>=1.20.1,<2
 pydantic>=2.14.4,<3
 pydantic-settings>=2.16.3,<3
 google-cloud-aiplatform>=2.7.0,<3
-# Floor matches core-api/pyproject.toml and core-worker's ``vertex``
-# extra so this local-dev install path resolves the same SDK range the
-# services do. (Not a feature floor: ``HttpOptions(base_url=...)``,
-# which VertexLLMProvider's multi-region handling uses, predates even
-# 1.74.0 — verified by constructing it there.)
-google-genai>=3.6.1
+# The floor is not the services' (core-api/pyproject.toml and core-worker's
+# ``vertex`` extra declare >=2.17.0): Dependabot keeps raising it to the
+# newest release, as it has since #1329. Nor is it a feature floor:
+# ``HttpOptions(base_url=...)``, which VertexLLMProvider's multi-region
+# handling uses, predates even 1.74.0 (verified by constructing it there).
+# Capped below 3 because google-cloud-aiplatform, above, requires
+# google-genai<3.0.0 (2.11.0, its latest on 2026-12-08, still does). With no
+# lock here, Dependabot raised this floor to 3.x alone (#2448), and from then
+# on this file could not be installed. The root pip entry in
+# .github/dependabot.yml now ignores google-genai majors: lift this cap and
+# drop that rule together, once google-cloud-aiplatform allows 3.
+google-genai>=2.34.0,<3
 # Used directly by core_api.clients.identity_token (Cloud Run ID-token
 # fetch) — explicit here instead of relying on google-cloud-aiplatform's
 # transitive pull, so a future GCP-SDK cleanup can't silently break it.
