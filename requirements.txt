@@ -14,7 +14,7 @@ pgvector>=0.5.1,<1
 alembic>=1.20.1,<2
 pydantic>=2.14.4,<3
 pydantic-settings>=2.16.3,<3
-google-cloud-aiplatform>=2.7.0,<3
+google-cloud-aiplatform>=2.10.0,<3
 # Floor matches core-api/pyproject.toml and core-worker's ``vertex``
 # extra so this local-dev install path resolves the same SDK range the
 # services do. (Not a feature floor: ``HttpOptions(base_url=...)``,
@@ -29,10 +29,10 @@ requests>=2.34.2,<3
 # google.auth is what core_api.clients.identity_token and
 # common.cloud_run_identity fetch the ID token with; listed for the same reason
 # as requests above. Range as core-api, core-worker and core-storage-api declare it.
-google-auth>=2.62.2,<3
-openai>=3.57.0,<4
-python-dateutil>=2.9.0.post0,<3
-httpx>=0.28.1,<1
+google-auth>=2.63.1,<3
+openai>=3.61.0,<4
+python-dateutil>=4.0.0,<5
+httpx>=0.29.0,<1
 httpx2>=2.17.1,<3
 mcp>=2.3.0,<3
 
@@ -41,9 +41,9 @@ argon2-cffi>=25.1.0
 cryptography>=50.0.2
 pyotp>=2.12.4
 # Capped as core-operations caps it (L-166).
-cachetools>=7.3.0,<8
+cachetools>=8.0.4,<9
 
-croniter>=6.2.4
+croniter>=7.0.0
 
 # Redis cache (optional — falls back to in-memory if not configured)
 redis[hiredis]>=8.2.0,<9
@@ -52,7 +52,7 @@ redis[hiredis]>=8.2.0,<9
 slowapi>=0.1.10,<1.0
 
 # Error tracking (optional — set SENTRY_DSN to enable)
-sentry-sdk[fastapi]>=2.74.0,<3
+sentry-sdk[fastapi]>=2.77.0,<3
 
 # Structured logging with GCP Cloud Logging severity mapping (common/structlog_config.py)
 structlog>=26.1.0,<27
@@ -61,7 +61,7 @@ structlog>=26.1.0,<27
 # nothing; to export over OTLP add
 # `opentelemetry-sdk opentelemetry-exporter-otlp-proto-http` (core-api's
 # [otel] extra) and set OTEL_EXPORTER_OTLP_ENDPOINT.
-opentelemetry-api>=1.45.1,<2
+opentelemetry-api>=1.45.3,<2
 
 # NOTE: google-cloud-pubsub is NOT listed here so OSS standalone deploys
 # (EVENT_BUS_BACKEND=inprocess, default) stay lightweight. GCP/SaaS
@@ -79,8 +79,8 @@ markdown-it-py>=4.3.0,<5
 tiktoken>=0.14.0,<1
 pysbd>=0.3.4,<1
 # The insights discover mode.
-numpy>=2.5.4,<3
+numpy>=2.5.5,<3
 # FastAPI's UploadFile and Form support.
-python-multipart>=0.0.33,<1
+python-multipart>=0.0.34,<1
 # SQLAlchemy[asyncio]'s greenlet, capped as the services cap it.
 greenlet<3.6.0
