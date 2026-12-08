@@ -10,6 +10,13 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [3.56.13](https://github.com/caura-ai/caura/compare/backend-v3.56.12...backend-v3.56.13) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** make the root requirements.txt installable again ([#2570](https://github.com/caura-ai/caura/issues/2570)) ([f8d7d7c](https://github.com/caura-ai/caura/commit/f8d7d7ce9346ca9e156a551d7b9f15feed4479bb))
+
 ## [3.56.12](https://github.com/caura-ai/caura/compare/backend-v3.56.11...backend-v3.56.12) (2026-12-07)
 
 
