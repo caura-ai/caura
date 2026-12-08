@@ -110,6 +110,14 @@ updates:
       # Drop it together with the /core-api rule, and raise both caps in one change.
       - dependency-name: "sentry-sdk"
         update-types: ["version-update:semver-major"]
+      # google-genai 3.x: google-cloud-aiplatform, in the same file, requires
+      # google-genai<3.0.0, so the two cannot be installed together. Nothing resolves
+      # requirements.txt on a pull request, so Dependabot raised the floor to 3.x anyway
+      # (#2448), and `pip install -r requirements.txt` failed from 2026-11-16 until the
+      # floor was put back. Drop this with the cap in requirements.txt and the /core-api
+      # rule below, once google-cloud-aiplatform allows google-genai 3.
+      - dependency-name: "google-genai"
+        update-types: ["version-update:semver-major"]
 
   # --- Python (uv): the four core services, ONE ENTRY EACH ---
   # uv (not pip): these services install FROZEN from their committed uv.lock, so only the
