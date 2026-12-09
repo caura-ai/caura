@@ -132,8 +132,9 @@ def test_inherited_codes_keep_their_shipped_spelling(const, value):
 
 def test_the_prose_prefix_still_matches_the_code_it_became():
     """Belt and braces on the above: the message these sites raise still opens
-    with the same token, so a client reading either surface agrees."""
-    src = (SRC / "core_api/routes/skills_inbox.py").read_text()
+    with the same token, so a client reading either surface agrees. Both
+    routers raise it through ``core_api.auth.require_tenant``."""
+    src = (SRC / "core_api/auth.py").read_text()
     assert f'"{errors.AUTH_TENANT_MISMATCH} —' in src
     assert f'"{errors.AUTH_UNAUTHENTICATED} —' in src
 
