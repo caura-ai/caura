@@ -636,6 +636,63 @@ class AuthContext:
             )
 
 
+def require_tenant(auth: AuthContext, explicit_tenant_id: str | None = None) -> str:
+    """The concrete tenant a route acts on (WT-4), for the STM and skills-inbox routes.
+
+    ``AuthContext.tenant_id`` is typed ``str | None`` because some bootstrap
+    paths land there pre-auth, but so does the OSS admin path (auth Path 1),
+    which deliberately builds ``AuthContext(tenant_id=None, is_admin=True)``.
+    Treating both as "missing tenant -> 401" told the most privileged
+    credential it did not authenticate.
+
+    Resolution order:
+
+    - Tenant-scoped credential (``auth.tenant_id`` set): the key's own tenant
+      wins. A conflicting explicit ``?tenant_id=`` is a 403; a tenant key must
+      not act on another tenant.
+    - Admin credential (no tenant of its own): acts on the tenant it names via
+      ``?tenant_id=``. Naming none is a 400 (a REQUEST problem: the credential
+      IS authenticated, so never 401).
+    - Neither: genuinely unauthenticated bootstrap context -> 401.
+
+    The mismatch comparison happens BEFORE any lookup, on the two strings
+    alone, so a caller cannot use the 403/404 split to learn whether a named
+    tenant exists. Returning the narrowed ``str`` lets mypy verify the
+    downstream calls without ``cast``s.
+    """
+    if auth.tenant_id:
+        if explicit_tenant_id is not None and explicit_tenant_id != auth.tenant_id:
+            # Neither id appears in the message, deliberately. The
+            # credential's own tenant is a binding its holder was not
+            # necessarily told (embedded and shared keys), so echoing it
+            # discloses it to anyone holding the key; the requested tenant
+            # is caller-controlled input, and reflecting it into a body
+            # that also lands in logs is a log-injection surface (and a
+            # stored-XSS one wherever an operator UI renders a detail
+            # string). ``!r`` quotes, it does not sanitize. Neither value
+            # is actionable anyway: clients branch on the machine-readable
+            # ``TENANT_MISMATCH`` prefix, not on the prose.
+            raise HTTPException(
+                status_code=403,
+                detail=coded_detail(
+                    errors.AUTH_TENANT_MISMATCH,
+                    "TENANT_MISMATCH — this credential is not scoped to the requested tenant.",
+                ),
+            )
+        return auth.tenant_id
+    if getattr(auth, "is_admin", False):
+        if explicit_tenant_id:
+            return explicit_tenant_id
+        raise HTTPException(
+            status_code=400,
+            detail="admin credential must name a tenant — pass ?tenant_id=",
+        )
+    raise HTTPException(
+        status_code=401,
+        detail=coded_detail(errors.AUTH_UNAUTHENTICATED, "UNAUTHENTICATED — auth context has no tenant_id"),
+    )
+
+
 def _parse_csv_header(value: str | None) -> list[str]:
     """Parse a comma-separated header value into a stripped, non-empty list."""
     if not value:

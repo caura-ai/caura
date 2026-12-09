@@ -41,12 +41,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 
 from core_api.agent_ids import canonical_service_agent_id
-from core_api.auth import AuthContext, get_auth_context
+from core_api.auth import AuthContext, get_auth_context, require_tenant
 from core_api.clients.storage_client import DocumentStatusChangedError, get_storage_client
 from core_api.errors import (
     AUTH_SKILLS_INBOX_FORBIDDEN,
-    AUTH_TENANT_MISMATCH,
-    AUTH_UNAUTHENTICATED,
     SKILL_FOLDER_TAKEN,
     coded_detail,
 )
@@ -81,56 +79,6 @@ async def _inbox_settings(tenant_id: str) -> dict:
     Phase 0), so no DB session is involved.
     """
     return await get_settings_for_display(tenant_id)
-
-
-def _require_tenant(auth: AuthContext, explicit_tenant_id: str | None = None) -> str:
-    """Every inbox endpoint needs a concrete tenant. ``AuthContext.tenant_id``
-    is typed ``str | None`` because some bootstrap paths land there
-    pre-auth — but so does the OSS admin path (auth Path 1), which
-    deliberately builds ``AuthContext(tenant_id=None, is_admin=True)``.
-    Wet-test defect WT-4: treating BOTH as "missing tenant → 401" told
-    the most privileged credential it did not authenticate.
-
-    Resolution order:
-
-    - Tenant-scoped credential (``auth.tenant_id`` set): the key's own
-      tenant wins. A conflicting explicit ``?tenant_id=`` is a 403 —
-      a tenant key must not act on another tenant.
-    - Admin credential (no tenant of its own): acts on the tenant it
-      names via ``?tenant_id=``. Naming none is a 400 (a REQUEST
-      problem — the credential IS authenticated, so never 401).
-    - Neither: genuinely unauthenticated bootstrap context → 401.
-
-    Returning the narrowed ``str`` lets mypy verify the downstream
-    calls without litter ``cast``s.
-    """
-    if auth.tenant_id:
-        if explicit_tenant_id is not None and explicit_tenant_id != auth.tenant_id:
-            # Neither id appears in the message — see the same guard in
-            # ``routes/stm.py`` for the full reasoning: the credential's own
-            # tenant is a binding its holder may never have been told, and
-            # the requested tenant is caller-controlled input that would be
-            # reflected into a body which also lands in logs. Clients branch
-            # on the ``TENANT_MISMATCH`` prefix, not on the prose.
-            raise HTTPException(
-                status_code=403,
-                detail=coded_detail(
-                    AUTH_TENANT_MISMATCH,
-                    "TENANT_MISMATCH — this credential is not scoped to the requested tenant.",
-                ),
-            )
-        return auth.tenant_id
-    if getattr(auth, "is_admin", False):
-        if explicit_tenant_id:
-            return explicit_tenant_id
-        raise HTTPException(
-            status_code=400,
-            detail="admin credential must name a tenant — pass ?tenant_id=",
-        )
-    raise HTTPException(
-        status_code=401,
-        detail=coded_detail(AUTH_UNAUTHENTICATED, "UNAUTHENTICATED — auth context has no tenant_id"),
-    )
 
 
 def _require_inbox_admin(auth: AuthContext) -> None:
@@ -748,7 +696,7 @@ async def _persist_status_transition(
 async def list_inbox(
     fleet_id: str | None = None,
     # Tenant selector for ADMIN credentials (auth Path 1 carries no
-    # tenant of its own — see _require_tenant / WT-4). Tenant-scoped
+    # tenant of its own — see require_tenant / WT-4). Tenant-scoped
     # keys may omit it (their own tenant wins) or echo it; a
     # conflicting value is a 403.
     tenant_id: str | None = Query(None),
@@ -778,7 +726,7 @@ async def list_inbox(
     says where the next starts. Each page lists its fresh cards before its
     deferred ones (Eldad, 2026-10-11).
     """
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     settings = await _inbox_settings(tenant_id)
     max_pending = (
         ((settings.get("skills_factory") or {}).get("inbox_max_pending"))
@@ -860,7 +808,7 @@ async def approve(
     critical audit row.
     """
     auth.enforce_read_only()
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     settings = await _inbox_settings(tenant_id)
     _require_inbox_admin(auth)
     approver = _approver(auth)
@@ -1065,7 +1013,7 @@ async def reject(
     their ``db`` arg and route through storage).
     """
     auth.enforce_read_only()
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     settings = await _inbox_settings(tenant_id)
     _require_inbox_admin(auth)
     sf = (settings or {}).get("skills_factory") if isinstance(settings, dict) else {}
@@ -1237,7 +1185,7 @@ async def quarantine(
     Reject crystallizes a poison row.
     """
     auth.enforce_read_only()
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     await _inbox_settings(tenant_id)
     _require_inbox_admin(auth)
     doc = await _load_doc_or_404(tenant_id=tenant_id, slug=slug)
@@ -1298,7 +1246,7 @@ async def defer(
     deferred items to the bottom + show "deferred N days ago".
     """
     auth.enforce_read_only()
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     await _inbox_settings(tenant_id)
     _require_inbox_admin(auth)
     doc = await _load_doc_or_404(tenant_id=tenant_id, slug=slug)
@@ -1364,7 +1312,7 @@ async def edit(
     Raw markdown only (per OQ-D — no WYSIWYG in MVP).
     """
     auth.enforce_read_only()
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     settings = await _inbox_settings(tenant_id)
     _require_inbox_admin(auth)
     sf = (settings or {}).get("skills_factory") if isinstance(settings, dict) else {}
