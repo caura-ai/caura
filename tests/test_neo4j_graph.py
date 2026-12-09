@@ -1,4 +1,4 @@
-"""The Neo4j graph mirror (``core_api.services.neo4j_graph``).
+"""The Neo4j graph (``core_api.services.neo4j_graph``): the extraction mirror and recall's expansion over it.
 
 Unit tests build the Cypher without a database. The ``live`` tests write to a
 real Neo4j and run only when ``NEO4J_TEST_URI`` names one, e.g.:
@@ -15,7 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from core_api.config import settings
+from core_api.config import Settings, settings
+from core_api.pipeline.steps.search.classify_query import ClassifyQuery
 from core_api.services import entity_extraction_worker as worker
 from core_api.services import neo4j_graph as g
 
@@ -187,6 +188,76 @@ async def test_the_worker_hands_over_resolved_entities_and_edges(monkeypatch):
     )
 
 
+# ── recall's graph expansion ──────────────────────────────────────────────
+
+
+def test_edges_weigh_what_they_weigh_in_postgres():
+    assert g.edge_weight("WORKS_ON") == 1.0
+    assert g.edge_weight("USES") == 0.7
+    assert g.edge_weight("LOCATED_IN") == 0.3
+    assert g.edge_weight("WORKS_FOR") == 0.5  # not in the table: the default
+
+
+def test_neo4j_reads_need_a_uri():
+    with pytest.raises(ValueError, match="NEO4J_URI"):
+        Settings(graph_read_backend="neo4j", neo4j_uri="")
+    assert (
+        Settings(
+            graph_read_backend="neo4j", neo4j_uri="bolt://x:7687"
+        ).graph_read_backend
+        == "neo4j"
+    )
+
+
+class _Storage:
+    def __init__(self):
+        self.calls = []
+
+    async def expand_graph(self, data):
+        self.calls.append(data["fleet_id"])
+        return {
+            str(ALICE): {"hop": 0, "weight": 1.0},
+            str(ACME): {"hop": 1, "weight": 0.5},
+        }
+
+
+async def _recall_expand(sc) -> dict:
+    return await ClassifyQuery._expand_per_fleet(sc, [ALICE], "t-1", ["f-1"], 2)
+
+
+async def test_recall_reads_postgres_by_default(monkeypatch):
+    monkeypatch.setattr(settings, "graph_read_backend", "postgres")
+    monkeypatch.setattr(
+        g, "expand", lambda *a: pytest.fail("neo4j read while postgres selected")
+    )
+    sc = _Storage()
+    assert await _recall_expand(sc) == {ALICE: (0, 1.0), ACME: (1, 0.5)}
+    assert sc.calls == ["f-1"]
+
+
+async def test_recall_reads_neo4j_when_selected(monkeypatch):
+    async def _neo4j(seeds, tenant_id, fleet_id, max_hops):
+        assert (seeds, tenant_id, fleet_id, max_hops) == ([ALICE], "t-1", "f-1", 2)
+        return {ALICE: (0, 1.0), ATLAS: (1, 1.0)}
+
+    monkeypatch.setattr(settings, "graph_read_backend", "neo4j")
+    monkeypatch.setattr(g, "expand", _neo4j)
+    sc = _Storage()
+    assert await _recall_expand(sc) == {ALICE: (0, 1.0), ATLAS: (1, 1.0)}
+    assert sc.calls == []
+
+
+async def test_recall_falls_back_to_postgres_when_neo4j_fails(monkeypatch):
+    async def _down(*_a):
+        raise ConnectionError("neo4j is down")
+
+    monkeypatch.setattr(settings, "graph_read_backend", "neo4j")
+    monkeypatch.setattr(g, "expand", _down)
+    sc = _Storage()
+    assert await _recall_expand(sc) == {ALICE: (0, 1.0), ACME: (1, 0.5)}
+    assert sc.calls == ["f-1"]
+
+
 # ── against a real Neo4j ──────────────────────────────────────────────────
 
 live = pytest.mark.skipif(
@@ -281,3 +352,29 @@ async def test_live_re_extraction_replaces_the_memorys_mentions(neo4j):
         "MATCH (:Memory {id: $m})-[:MENTIONS]->(e) RETURN e.name AS name", m=str(MEMORY)
     )
     assert mentioned == [{"name": "alice"}]
+
+
+@live
+async def test_live_expand_walks_both_directions_by_hop_and_weight(neo4j):
+    tenant, _query = neo4j
+    assert await _mirror(tenant, MEMORY, _entities(), _relations())
+    # alice -WORKS_ON-> atlas, alice -WORKS_FOR-> acme, report -CREATED_BY-> alice,
+    # atlas -RELATED_TO-> acme
+    one = await g.expand([ATLAS], tenant, None, 1)
+    assert one == {ATLAS: (0, 1.0), ALICE: (1, 1.0), ACME: (1, 0.5)}
+    two = await g.expand([ATLAS], tenant, None, 2)
+    assert two == {**one, REPORT: (2, 1.0)}
+
+
+@live
+async def test_live_expand_stays_in_its_tenant_and_fleet(neo4j):
+    tenant, query = neo4j
+    assert await _mirror(tenant, MEMORY, _entities(), _relations())
+    assert await g.expand([ATLAS], f"other-{tenant}", None, 2) == {ATLAS: (0, 1.0)}
+    await query("MATCH (e:Entity {id: $id}) SET e.fleet_id = 'fleet-b'", id=str(ALICE))
+    in_a = await g.expand([ATLAS], tenant, "fleet-a", 2)
+    assert (
+        ALICE not in in_a and REPORT not in in_a
+    )  # alice is fleet-b; report is reached only through her
+    assert ACME in in_a  # no fleet: visible to every fleet
+    assert ALICE in await g.expand([ATLAS], tenant, "fleet-b", 2)

@@ -21,7 +21,9 @@ into the query text. Every one comes from the ontology's closed vocabulary and
 is checked against it first; no extracted string reaches a query except as a
 parameter.
 
-The Postgres graph stays the system of record and recall still reads only it.
+The Postgres graph stays the system of record. Recall reads this graph only
+when ``GRAPH_READ_BACKEND=neo4j``, through :func:`expand`, and falls back to
+Postgres whenever that raises.
 Nothing here can fail extraction: every error is logged and swallowed.
 
 Not mirrored yet: memory deletes and entity merges. A deleted memory's node
@@ -37,7 +39,9 @@ from typing import Any
 from uuid import UUID
 
 from common import ontology
+from common.constants import DEFAULT_RELATION_TYPE_WEIGHT, RELATION_TYPE_WEIGHTS
 from core_api.config import settings
+from core_api.constants import GRAPH_MAX_EXPANDED_ENTITIES
 
 logger = logging.getLogger(__name__)
 
@@ -212,3 +216,66 @@ async def mirror_extraction(
         logger.warning("neo4j mirror failed for memory %s (non-fatal)", memory_id, exc_info=True)
         return False
     return True
+
+
+# Both directions, as the Postgres expansion walks both. ``b:Entity`` leaves
+# out the Memory nodes, and with them MENTIONS edges.
+_EXPAND = (
+    "MATCH (a:Entity)-[r]-(b:Entity) "
+    "WHERE a.id IN $ids AND a.tenant_id = $tenant_id AND b.tenant_id = $tenant_id "
+    "AND ($fleet_id IS NULL OR b.fleet_id IS NULL OR b.fleet_id = $fleet_id) "
+    "RETURN b.id AS id, type(r) AS type"
+)
+
+
+def edge_weight(relationship_type: str) -> float:
+    """The same per-type weight the Postgres expansion gives an edge."""
+    return RELATION_TYPE_WEIGHTS.get(relationship_type.lower(), DEFAULT_RELATION_TYPE_WEIGHT)
+
+
+async def expand(
+    seed_entity_ids: list[UUID],
+    tenant_id: str,
+    fleet_id: str | None,
+    max_hops: int,
+) -> dict[UUID, tuple[int, float]]:
+    """Recall's graph expansion over Neo4j: ``{entity_id: (hop, weight)}``.
+
+    The contract of ``entity_expand_graph`` in core-storage-api, walked the
+    same way: seeds at hop 0 / weight 1.0, one query per hop over edges in
+    both directions, each entity kept at the hop it is first reached with the
+    heaviest edge that reached it, and the frontier capped at
+    ``GRAPH_MAX_EXPANDED_ENTITIES`` by (weight desc, id). A fleet keeps
+    neighbours in that fleet or in none. Unlike Postgres, edges whose only
+    evidence is a deleted memory are still walked: deletes are not mirrored.
+
+    Raises on any Neo4j error; the caller falls back to Postgres.
+    """
+    hops: dict[UUID, tuple[int, float]] = dict.fromkeys(seed_entity_ids, (0, 1.0))
+    frontier: set[UUID] = set(seed_entity_ids)
+    from neo4j import READ_ACCESS
+
+    async with _get_driver().session(
+        database=settings.neo4j_database, default_access_mode=READ_ACCESS
+    ) as session:
+        for hop in range(1, max_hops + 1):
+            if not frontier:
+                break
+            if len(frontier) > GRAPH_MAX_EXPANDED_ENTITIES:
+                frontier = set(
+                    sorted(frontier, key=lambda eid: (-hops.get(eid, (hop, 0.0))[1], eid))[
+                        :GRAPH_MAX_EXPANDED_ENTITIES
+                    ]
+                )
+            result = await session.run(
+                _EXPAND, {"ids": [str(e) for e in frontier], "tenant_id": tenant_id, "fleet_id": fleet_id}
+            )
+            neighbours: dict[UUID, float] = {}
+            async for row in result:
+                eid, w = UUID(row["id"]), edge_weight(row["type"])
+                if w > neighbours.get(eid, -1.0):
+                    neighbours[eid] = w
+            for eid, w in neighbours.items():
+                hops.setdefault(eid, (hop, w))
+            frontier = neighbours.keys() - {eid for eid, (h, _) in hops.items() if h < hop}
+    return hops
