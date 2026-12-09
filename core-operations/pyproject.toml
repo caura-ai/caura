@@ -13,8 +13,8 @@ dependencies = [
     "pydantic-settings>=2.15.0,<3",
     "httpx>=0.27,<1",
     "structlog>=25.4,<27",
-    "python-dateutil>=2.8,<3",
-    "cachetools>=7.1.7,<8",
+    "python-dateutil>=2.8,<5",
+    "cachetools>=7.1.7,<9",
     # ``identity_token._fetch_blocking`` fetches the Cloud Run ID token for
     # core-api through google.auth's requests transport. Declared here rather
     # than left to the [pubsub] extra's transitive chain, so an install
