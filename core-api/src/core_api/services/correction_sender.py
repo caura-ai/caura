@@ -97,8 +97,12 @@ def _bus_secret() -> str:
     return own or settings.core_storage_shared_secret.get_secret_value()
 
 
-async def _bus_headers() -> dict[str, str]:
-    """The system secret, and a Cloud Run ID token for the bus when one is available."""
+async def bus_headers() -> dict[str, str]:
+    """The system secret, and a Cloud Run ID token for the bus when one is available.
+
+    Every system call to the bus sends these: correction sends here, and baton
+    state reads in :mod:`core_api.services.baton_notices`.
+    """
     headers = {"X-Caura-System-Secret": _bus_secret()}
     base = settings.collaboration_api_url.strip().rstrip("/")
     if base.startswith("https://"):
@@ -192,7 +196,7 @@ async def _post_bus(tenant_id: str, correction: dict, batch: list[dict]) -> dict
         },
         "recipients": [{"agent_id": r["agent_id"], "first_seen_by_you": r["first_seen"]} for r in batch],
     }
-    headers = {**await _bus_headers(), "Idempotency-Key": correction["id"]}
+    headers = {**await bus_headers(), "Idempotency-Key": correction["id"]}
     try:
         async with httpx.AsyncClient(timeout=BUS_TIMEOUT_S) as client:
             resp = await client.post(url, json=body, headers=headers)
@@ -380,7 +384,7 @@ async def send_correction(tenant_id: str, correction_id: str, *, sent_by: str) -
 async def _bus_status(tenant_id: str, correction_id: str) -> dict | None:
     url = f"{settings.collaboration_api_url.rstrip('/')}/api/v1/bus/system/corrections/{correction_id}"
     async with httpx.AsyncClient(timeout=BUS_TIMEOUT_S) as client:
-        resp = await client.get(url, params={"tenant_id": tenant_id}, headers=await _bus_headers())
+        resp = await client.get(url, params={"tenant_id": tenant_id}, headers=await bus_headers())
     if resp.status_code == 404:
         return None
     resp.raise_for_status()
