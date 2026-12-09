@@ -67,7 +67,6 @@ EMBEDDING_PROVIDERS = frozenset({"none", "openai", "local", "other"})
 ENTITY_EXTRACTION_PROVIDERS = frozenset({"none", "openai", "anthropic", "openrouter", "gemini", "other"})
 RANK_PROVIDERS = frozenset({"noop", "local", "other"})
 EVENT_BUS_BACKENDS = frozenset({"inprocess", "pubsub"})
-DEPLOY_KINDS = frozenset({"docker", "source"})
 
 # The Dockerfile stamps this file into the image; nothing else does, so its
 # presence is the deploy kind.

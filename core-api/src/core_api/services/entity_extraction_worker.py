@@ -113,7 +113,6 @@ _LITERAL_OR_ATTR_RE = re.compile(
 
 # A42 / graph-build fix (B): the identifier guard lives in ``common.entity_naming``
 # so the nightly duplicate resolver in core-storage-api applies the same rule.
-_QUALIFIER_RE = _entity_naming.QUALIFIER_RE
 _qualifier_signature = _entity_naming.qualifier_signature
 _same_identifier_signature = _entity_naming.same_identifier_signature
 
