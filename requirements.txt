@@ -27,12 +27,12 @@ google-cloud-aiplatform>=2.7.0,<3
 # .github/dependabot.yml now ignores google-genai majors: lift this cap and
 # drop that rule together, once google-cloud-aiplatform allows 3.
 google-genai>=2.34.0,<3
-# Used directly by core_api.clients.identity_token (Cloud Run ID-token
+# Used directly by common.identity_token (Cloud Run ID-token
 # fetch) — explicit here instead of relying on google-cloud-aiplatform's
 # transitive pull, so a future GCP-SDK cleanup can't silently break it.
 # Capped as core-worker caps it (L-166).
 requests>=2.34.2,<3
-# google.auth is what core_api.clients.identity_token and
+# google.auth is what common.identity_token and
 # common.cloud_run_identity fetch the ID token with; listed for the same reason
 # as requests above. Range as core-api, core-worker and core-storage-api declare it.
 google-auth>=2.62.2,<3

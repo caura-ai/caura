@@ -4,7 +4,7 @@ When core-api runs on Cloud Run with ``--no-allow-unauthenticated``, every
 caller must present an ID token whose audience is core-api's URL. On Cloud
 Run the metadata server issues one to the service's own account, and
 ``google.auth`` wraps the fetch. The same pattern as
-``core_api.clients.identity_token``, with two differences:
+``common.identity_token``, with two differences:
 
 - The token goes in ``X-Serverless-Authorization``. Cloud Run checks it and
   strips its signature, and it leaves ``X-API-Key`` (the admin credential)

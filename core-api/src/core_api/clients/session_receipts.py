@@ -10,7 +10,7 @@ from uuid import UUID
 
 import httpx
 
-from core_api.clients.identity_token import fetch_auth_header
+from common.identity_token import fetch_auth_header
 
 MAX_CHECKS = 100
 _MAX_RESPONSE_BYTES = 65536

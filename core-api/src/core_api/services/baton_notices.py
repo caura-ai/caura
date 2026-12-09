@@ -42,6 +42,7 @@ from typing import Literal
 import httpx
 from fastapi import HTTPException
 
+from common.identity_token import fetch_auth_header
 from core_api.agent_ids import AgentIdentity
 from core_api.audit_actor import audit_principal
 from core_api.clients.storage_client import get_storage_client
