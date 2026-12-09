@@ -30,8 +30,9 @@ Deletes: a soft-deleted memory's node is marked ``deleted`` and recall skips
 an edge none of whose evidence is live, as Postgres does (M-92). Tenant and
 fleet purges remove their nodes. Mirrored from the storage client's
 id-carrying deletes (``soft_delete_memory``, ``soft_delete_by_ids``) and its
-purges. Not mirrored yet: deletes by filter or by run (storage returns only a
-count), quarantine, and entity merges.
+purges. Deletes by filter or by run (storage returns only a count) and
+quarantine are reconciled later by :mod:`core_api.services.neo4j_sweep`.
+Not mirrored yet: entity merges.
 """
 
 from __future__ import annotations

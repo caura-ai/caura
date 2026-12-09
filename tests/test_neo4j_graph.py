@@ -9,6 +9,7 @@ real Neo4j and run only when ``NEO4J_TEST_URI`` names one, e.g.:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from types import SimpleNamespace
@@ -494,3 +495,86 @@ async def test_live_purges_remove_their_tenant_or_fleet(neo4j):
     assert await query("MATCH (n {tenant_id: $tenant}) RETURN count(n) AS n") == [
         {"n": 0}
     ]
+
+
+# ── the liveness sweep (core_api.services.neo4j_sweep) ───────────────────
+
+
+class _LiveSet:
+    """A stand-in for ``bulk_get_memories``: a row for each live id, else None."""
+
+    def __init__(self, live: set[str]):
+        self.live = live
+        self.calls: list[tuple[str, list[str]]] = []
+
+    async def bulk_get_memories(self, ids, tenant_id, **_kw):
+        self.calls.append((tenant_id, list(ids)))
+        return [{"id": i} if i in self.live else None for i in ids]
+
+
+async def test_the_sweep_is_off_without_a_uri(monkeypatch):
+    from core_api.services import neo4j_sweep
+
+    monkeypatch.setattr(settings, "neo4j_uri", "")
+    monkeypatch.setattr(
+        neo4j_sweep,
+        "get_storage_client",
+        lambda: pytest.fail("storage asked while off"),
+    )
+    assert await neo4j_sweep.reconcile_once() == {
+        "checked": 0,
+        "marked": 0,
+        "unmarked": 0,
+    }
+
+
+async def test_a_failed_sweep_round_does_not_stop_the_loop(monkeypatch):
+    from core_api.services import neo4j_sweep
+
+    rounds = []
+
+    async def _round():
+        rounds.append(1)
+        raise ConnectionError("neo4j is down")
+
+    async def _sleep(_s):
+        if len(rounds) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(neo4j_sweep, "reconcile_once", _round)
+    monkeypatch.setattr(neo4j_sweep.asyncio, "sleep", _sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await neo4j_sweep.sweep_loop()
+    assert len(rounds) == 2
+
+
+@live
+async def test_live_the_sweep_marks_and_unmarks_to_match_postgres(neo4j, monkeypatch):
+    from core_api.services import neo4j_sweep
+
+    tenant, _query = neo4j
+    second = uuid.uuid4()
+    edge = [g.GraphRelation(ALICE, "works_on", ATLAS)]
+    assert await _mirror(tenant, MEMORY, _entities(), edge)
+    assert await _mirror(tenant, second, _entities(), edge)
+    # Both memories went by filter (no ids reached Neo4j): the sweep finds them.
+    storage = _LiveSet(set())
+    monkeypatch.setattr(neo4j_sweep, "get_storage_client", lambda: storage)
+    counts = await neo4j_sweep.reconcile_once(page_size=1)
+    assert (
+        counts["marked"] >= 2 and counts["unmarked"] == 0
+    )  # other tests' tenants may be swept too
+    assert await g.expand([ALICE], tenant, None, 1) == {ALICE: (0, 1.0)}
+    # One comes back (released from quarantine): its edge is walked again.
+    storage.live = {str(second)}
+    counts = await neo4j_sweep.reconcile_once(page_size=1)
+    assert counts["unmarked"] >= 1
+    assert ATLAS in await g.expand([ALICE], tenant, None, 1)
+    # A round with nothing to change changes nothing.
+    assert (await neo4j_sweep.reconcile_once())["unmarked"] == 0
+    # Each memory was looked up in its own tenant.
+    assert all(
+        t == tenant
+        for t, ids in storage.calls
+        if str(MEMORY) in ids or str(second) in ids
+    )

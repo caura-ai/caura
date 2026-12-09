@@ -541,6 +541,10 @@ class Settings(BaseSettings, StorageSecretSettings):
     # Which store recall's graph expansion reads. "neo4j" needs NEO4J_URI (checked
     # at startup) and falls back to Postgres per call when Neo4j errors.
     graph_read_backend: Literal["postgres", "neo4j"] = "postgres"
+    # How often core-api reconciles Neo4j's memory liveness with Postgres
+    # (services/neo4j_sweep.py): the deletes and quarantines the client cannot
+    # mirror directly. Runs only when NEO4J_URI is set.
+    neo4j_sweep_interval_seconds: int = Field(default=900, ge=60)
 
     @model_validator(mode="after")
     def resolve_admin_api_key(self) -> Self:
