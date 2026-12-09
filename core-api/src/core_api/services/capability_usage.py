@@ -214,10 +214,6 @@ async def _default_flush(rows: list[dict]) -> None:
 _aggregator_singleton: CapabilityUsageAggregator | None = None
 
 
-def get_aggregator() -> CapabilityUsageAggregator | None:
-    return _aggregator_singleton
-
-
 def set_aggregator(agg: CapabilityUsageAggregator | None) -> None:
     global _aggregator_singleton
     _aggregator_singleton = agg

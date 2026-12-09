@@ -1660,17 +1660,3 @@ class STMWriteResponse(BaseModel):
     ttl: int
     posted_at: datetime
     latency_ms: int = 0
-
-
-class BackgroundTaskOut(BaseModel):
-    id: UUID
-    task_name: str
-    memory_id: UUID | None = None
-    tenant_id: str
-    status: str
-    error_message: str | None = None
-    error_traceback: str | None = None
-    created_at: datetime
-    completed_at: datetime | None = None
-
-    model_config = {"from_attributes": True}

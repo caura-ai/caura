@@ -39,7 +39,6 @@ def _resolve_asset_root() -> Path:
 
 _asset_root = _resolve_asset_root()
 _plugin_dir = _asset_root / "plugin" / "src"
-_plugin_src = _plugin_dir / "index.ts"
 _plugin_files = [
     "index.ts",
     "prompt-section.ts",
