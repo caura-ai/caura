@@ -760,11 +760,17 @@ async def lifespan(app):
         from core_api.services.background_retry import retry_loop
 
         retry_task = asyncio.create_task(retry_loop(), name="background-model-retries")
+        loops = [retry_task]
+        if neo4j_graph.enabled():
+            from core_api.services.neo4j_sweep import sweep_loop
+
+            loops.append(asyncio.create_task(sweep_loop(), name="neo4j-liveness-sweep"))
         try:
             yield
         finally:
-            retry_task.cancel()
-            await asyncio.gather(retry_task, return_exceptions=True)
+            for task in loops:
+                task.cancel()
+            await asyncio.gather(*loops, return_exceptions=True)
             set_background_reserver(None)
 
         await settings_cache_relay.stop_listener(invalidation_listener)
