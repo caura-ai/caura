@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from common.enrichment.constants import SERVER_RESERVED_MEMORY_TYPES
 from core_api.agent_ids import canonical_service_agent_id
-from core_api.auth import AuthContext, get_auth_context
+from core_api.auth import AuthContext, get_auth_context, require_tenant
 from core_api.config import settings
 from core_api.constants import (
     MAX_CONTENT_LENGTH,
@@ -21,8 +21,6 @@ from core_api.constants import (
 from core_api.errors import (
     AUTH_AGENT_CREDENTIAL_FORBIDDEN,
     AUTH_AGENT_TRUST_TOO_LOW,
-    AUTH_TENANT_MISMATCH,
-    AUTH_UNAUTHENTICATED,
     coded_detail,
 )
 from core_api.middleware.per_tenant_concurrency import per_tenant_slot
@@ -172,68 +170,6 @@ def _check_stm_enabled() -> None:
         raise HTTPException(status_code=422, detail=STM_DISABLED_DETAIL)
 
 
-def _require_tenant(auth: AuthContext, explicit_tenant_id: str | None = None) -> str:
-    """Twin of ``skills_inbox._require_tenant`` — the other half of WT-4.
-
-    Every STM endpoint needs a concrete tenant. ``AuthContext.tenant_id``
-    is typed ``str | None`` because some bootstrap paths land there
-    pre-auth — but so does the OSS admin path (auth Path 1), which
-    deliberately builds ``AuthContext(tenant_id=None, is_admin=True)``.
-    Treating BOTH as "missing tenant → 401" told the most privileged
-    credential it did not authenticate. #987 fixed that on the
-    skills-inbox routes and left this copy of the same helper out of
-    scope; this closes it.
-
-    Resolution order (identical to the inbox twin):
-
-    - Tenant-scoped credential (``auth.tenant_id`` set): the key's own
-      tenant wins. A conflicting explicit ``?tenant_id=`` is a 403 —
-      a tenant key must not act on another tenant.
-    - Admin credential (no tenant of its own): acts on the tenant it
-      names via ``?tenant_id=``. Naming none is a 400 (a REQUEST
-      problem — the credential IS authenticated, so never 401).
-    - Neither: genuinely unauthenticated bootstrap context → 401.
-
-    The mismatch comparison happens BEFORE any lookup, on the two
-    strings alone, so a caller cannot use the 403/404 split to learn
-    whether a named tenant exists.
-
-    Returning the narrowed ``str`` lets mypy verify the downstream
-    calls without litter ``cast``s.
-    """
-    if auth.tenant_id:
-        if explicit_tenant_id is not None and explicit_tenant_id != auth.tenant_id:
-            # Neither id appears in the message, deliberately. The
-            # credential's own tenant is a binding its holder was not
-            # necessarily told (embedded and shared keys), so echoing it
-            # discloses it to anyone holding the key; the requested tenant
-            # is caller-controlled input, and reflecting it into a body
-            # that also lands in logs is a log-injection surface (and a
-            # stored-XSS one wherever an operator UI renders a detail
-            # string). ``!r`` quotes, it does not sanitize. Neither value
-            # is actionable anyway — clients branch on the machine-readable
-            # ``TENANT_MISMATCH`` prefix, not on the prose.
-            raise HTTPException(
-                status_code=403,
-                detail=coded_detail(
-                    AUTH_TENANT_MISMATCH,
-                    "TENANT_MISMATCH — this credential is not scoped to the requested tenant.",
-                ),
-            )
-        return auth.tenant_id
-    if getattr(auth, "is_admin", False):
-        if explicit_tenant_id:
-            return explicit_tenant_id
-        raise HTTPException(
-            status_code=400,
-            detail="admin credential must name a tenant — pass ?tenant_id=",
-        )
-    raise HTTPException(
-        status_code=401,
-        detail=coded_detail(AUTH_UNAUTHENTICATED, "UNAUTHENTICATED — auth context has no tenant_id"),
-    )
-
-
 # ---------------------------------------------------------------------------
 # Notes (per-agent private)
 # ---------------------------------------------------------------------------
@@ -244,7 +180,7 @@ async def get_notes(
     auth: AuthContext = Depends(get_auth_context),
     agent_id: str = Query(...),
     # Tenant selector for ADMIN credentials (auth Path 1 carries no
-    # tenant of its own — see _require_tenant / WT-4). Tenant-scoped
+    # tenant of its own — see require_tenant / WT-4). Tenant-scoped
     # keys may omit it (their own tenant wins) or echo it; a
     # conflicting value is a 403. Notes are named by ``agent_id``
     # alone, so there was no other way for an admin to say WHOSE.
@@ -252,7 +188,7 @@ async def get_notes(
     limit: int = Query(default=50, ge=1, le=200),
 ):
     _check_stm_enabled()
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     # The caller-supplied query param must MATCH the authenticated agent identity
     # (gateway X-Agent-ID) — this refuses a mismatch rather than overriding it.
     # Notes are per-agent PRIVATE (see the section header), so an agent credential
@@ -283,7 +219,7 @@ async def clear_notes(
 ):
     _check_stm_enabled()
     auth.enforce_read_only()
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     # The query param must MATCH the authenticated agent identity — an agent
     # credential must not clear a peer agent's notes by naming it.
     await _enforce_note_owner(auth, tenant_id, agent_id)
@@ -310,7 +246,7 @@ async def get_bulletin(
     limit: int = Query(default=100, ge=1, le=500),
 ):
     _check_stm_enabled()
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     _reject_install_bulletin_access(auth)
     # A bare tenant credential has tenant-admin authority by convention; only
     # agent credentials enter the fleet trust ladder.
@@ -336,7 +272,7 @@ async def clear_bulletin(
 ):
     _check_stm_enabled()
     auth.enforce_read_only()
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     _reject_install_bulletin_access(auth)
     # Tenant-admin credentials retain tenant-wide clear access, matching the
     # authorization convention used by the other private REST surfaces.
@@ -412,7 +348,7 @@ async def promote_stm(
     _check_stm_enabled()
     auth.enforce_read_only()
     auth.enforce_usage_limits()
-    tenant_id = _require_tenant(auth, tenant_id)
+    tenant_id = require_tenant(auth, tenant_id)
     # A promote IS an LTM write, so it owes the same gates as POST /memories.
     # It reached LTM having paid only the two above, which meant the STM door
     # into long-term memory was cheaper than the front door.
@@ -454,7 +390,7 @@ async def promote_stm(
         body.fleet_id = agent["fleet_id"]
     # Skip enforcement + metering for admin, as POST /memories does. Note this
     # branch was DEAD before the WT-4 fix above: an admin credential (tenant_id
-    # None) never got past ``_require_tenant``. It is deliberately still keyed
+    # None) never got past ``require_tenant``. It is deliberately still keyed
     # on ``auth.tenant_id`` and not on the resolved ``tenant_id``, which is now
     # set for admins too.
     if auth.tenant_id:
