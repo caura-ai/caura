@@ -258,6 +258,81 @@ async def test_recall_falls_back_to_postgres_when_neo4j_fails(monkeypatch):
     assert sc.calls == ["f-1"]
 
 
+# ── deletes reach Neo4j through the storage client ───────────────────────
+
+
+@pytest.fixture
+def mirrored(monkeypatch):
+    from core_api.clients import storage_client
+
+    calls = []
+
+    async def _mark(tenant_id, ids):
+        calls.append(("deleted", tenant_id, list(ids)))
+        return True
+
+    async def _purge(tenant_id, fleet_id=None):
+        calls.append(("purged", tenant_id, fleet_id))
+        return True
+
+    monkeypatch.setattr(g, "mark_memories_deleted", _mark)
+    monkeypatch.setattr(g, "purge", _purge)
+    sc = storage_client.CoreStorageClient.__new__(storage_client.CoreStorageClient)
+    return sc, calls
+
+
+async def test_a_soft_delete_is_mirrored_only_when_storage_deleted(
+    mirrored, monkeypatch
+):
+    sc, calls = mirrored
+    results = iter([True, False])
+
+    async def _delete(*_a, **_kw):
+        return next(results)
+
+    monkeypatch.setattr(sc, "_delete", _delete, raising=False)
+    assert await sc.soft_delete_memory("m-1", "t-1") is True
+    assert await sc.soft_delete_memory("m-2", "t-1") is False
+    assert calls == [("deleted", "t-1", ["m-1"])]
+
+
+async def test_bulk_deletes_and_purges_are_mirrored(mirrored, monkeypatch):
+    sc, calls = mirrored
+
+    async def _post(path, data, **_kw):
+        return {"deleted": 2 if path.endswith("by-ids") else {"memories": 2}}
+
+    monkeypatch.setattr(sc, "_post", _post, raising=False)
+    assert await sc.soft_delete_by_ids("t-1", ["m-1", "m-2"]) == 2
+    await sc.purge_fleet_data("t-1", "f-1")
+    await sc.purge_tenant_data("t-1")
+    assert calls == [
+        ("deleted", "t-1", ["m-1", "m-2"]),
+        ("purged", "t-1", "f-1"),
+        ("purged", "t-1", None),
+    ]
+
+
+async def test_delete_mirrors_are_off_without_a_uri(monkeypatch):
+    monkeypatch.setattr(settings, "neo4j_uri", "")
+    monkeypatch.setattr(
+        g, "_get_driver", lambda: pytest.fail("driver opened while off")
+    )
+    assert await g.mark_memories_deleted("t-1", ["m-1"]) is False
+    assert await g.purge("t-1") is False
+
+
+async def test_a_delete_mirror_failure_never_raises(monkeypatch):
+    class _Broken:
+        def session(self, **_kw):
+            raise ConnectionError("neo4j is down")
+
+    monkeypatch.setattr(settings, "neo4j_uri", "bolt://nowhere:7687")
+    monkeypatch.setattr(g, "_get_driver", lambda: _Broken())
+    assert await g.mark_memories_deleted("t-1", ["m-1"]) is False
+    assert await g.purge("t-1", "f-1") is False
+
+
 # ── against a real Neo4j ──────────────────────────────────────────────────
 
 live = pytest.mark.skipif(
@@ -378,3 +453,44 @@ async def test_live_expand_stays_in_its_tenant_and_fleet(neo4j):
     )  # alice is fleet-b; report is reached only through her
     assert ACME in in_a  # no fleet: visible to every fleet
     assert ALICE in await g.expand([ATLAS], tenant, "fleet-b", 2)
+
+
+@live
+async def test_live_an_edge_lives_while_any_of_its_evidence_does(neo4j):
+    tenant, _query = neo4j
+    second = uuid.uuid4()
+    edge = [g.GraphRelation(ALICE, "works_on", ATLAS)]
+    assert await _mirror(tenant, MEMORY, _entities(), edge)
+    assert await _mirror(tenant, second, _entities(), edge)
+    assert await g.mark_memories_deleted(tenant, [str(MEMORY)])
+    assert ATLAS in await g.expand(
+        [ALICE], tenant, None, 1
+    )  # the second memory still asserts it
+    assert await g.mark_memories_deleted(tenant, [str(second)])
+    assert await g.expand([ALICE], tenant, None, 1) == {ALICE: (0, 1.0)}
+
+
+@live
+async def test_live_a_delete_in_another_tenant_changes_nothing(neo4j):
+    tenant, _query = neo4j
+    assert await _mirror(
+        tenant, MEMORY, _entities(), [g.GraphRelation(ALICE, "works_on", ATLAS)]
+    )
+    assert await g.mark_memories_deleted(f"other-{tenant}", [str(MEMORY)])
+    assert ATLAS in await g.expand([ALICE], tenant, None, 1)
+
+
+@live
+async def test_live_purges_remove_their_tenant_or_fleet(neo4j):
+    tenant, query = neo4j
+    assert await _mirror(tenant, MEMORY, _entities(), _relations())
+    await query("MATCH (e:Entity {id: $id}) SET e.fleet_id = 'fleet-b'", id=str(ALICE))
+    assert await g.purge(tenant, "fleet-b")
+    names = await query(
+        "MATCH (e:Entity {tenant_id: $tenant}) RETURN e.name AS name ORDER BY name"
+    )
+    assert [r["name"] for r in names] == ["acme", "atlas", "q3 report"]
+    assert await g.purge(tenant)
+    assert await query("MATCH (n {tenant_id: $tenant}) RETURN count(n) AS n") == [
+        {"n": 0}
+    ]
