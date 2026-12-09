@@ -1,0 +1,214 @@
+"""The Neo4j knowledge graph, written beside the Postgres one.
+
+Off unless ``NEO4J_URI`` is set. When on, ``process_entity_extraction`` hands
+each memory's resolved entities and relations here AFTER its Postgres writes,
+and this module mirrors them into Neo4j, typed by :mod:`common.ontology`:
+
+* ``(:Entity:<Type>:<Ancestor>... {id, tenant_id, fleet_id, name, type})``.
+  ``id`` is the Postgres entity id, so the two stores name the same node the
+  same way. A person is ``:Entity:Person:Agent``, so ``MATCH (a:Agent)`` finds
+  people and organizations alike.
+* ``(:Memory {id, tenant_id, fleet_id})-[:MENTIONS {role}]->(:Entity)``. A
+  memory's mentions are replaced on every extraction, so a re-extracted memory
+  does not keep the edges of its old text.
+* ``(:Entity)-[:<RELATION_TYPE> {tenant_id, evidence, raw_types, weight}]->(:Entity)``,
+  one edge per (from, type, to). ``evidence`` lists the memory ids that
+  asserted it and ``weight`` counts them; ``raw_types`` keeps the model's own
+  spellings.
+
+Labels and relationship types cannot be Cypher parameters, so they are written
+into the query text. Every one comes from the ontology's closed vocabulary and
+is checked against it first; no extracted string reaches a query except as a
+parameter.
+
+The Postgres graph stays the system of record and recall still reads only it.
+Nothing here can fail extraction: every error is logged and swallowed.
+
+Not mirrored yet: memory deletes and entity merges. A deleted memory's node
+and its evidence entries stay in Neo4j until that path is added.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+from common import ontology
+from core_api.config import settings
+
+logger = logging.getLogger(__name__)
+
+_driver: Any = None
+_schema_ready = False
+
+_SCHEMA = (
+    "CREATE CONSTRAINT caura_entity_id IF NOT EXISTS FOR (e:Entity) REQUIRE e.id IS UNIQUE",
+    "CREATE CONSTRAINT caura_memory_id IF NOT EXISTS FOR (m:Memory) REQUIRE m.id IS UNIQUE",
+    "CREATE INDEX caura_entity_tenant IF NOT EXISTS FOR (e:Entity) ON (e.tenant_id)",
+)
+
+
+@dataclass(frozen=True)
+class GraphEntity:
+    id: UUID
+    name: str
+    raw_type: str
+    role: str
+
+
+@dataclass(frozen=True)
+class GraphRelation:
+    from_id: UUID
+    raw_type: str
+    to_id: UUID
+
+
+def enabled() -> bool:
+    return bool(settings.neo4j_uri)
+
+
+def labels_for(type_: str) -> list[str]:
+    """``person`` -> ``["Entity", "Person", "Agent"]``: the type and its ancestors."""
+    # ``ancestors`` only walks ``ENTITY_TYPES``, so every label is an ontology name.
+    return ["Entity"] + [t.title() for t in ontology.ancestors(type_) if t != ontology.ROOT_TYPE]
+
+
+def relationship_type(relation_type: str) -> str:
+    """``works_on`` -> ``WORKS_ON``, refusing anything outside the ontology."""
+    if relation_type not in ontology.RELATION_TYPES:
+        raise ValueError(f"not an ontology relation: {relation_type!r}")
+    return relation_type.upper()
+
+
+def _get_driver() -> Any:
+    global _driver
+    if _driver is None:
+        from neo4j import AsyncGraphDatabase
+
+        _driver = AsyncGraphDatabase.driver(
+            settings.neo4j_uri,
+            auth=(settings.neo4j_user, settings.neo4j_password.get_secret_value()),
+        )
+    return _driver
+
+
+async def close() -> None:
+    """Close the driver at shutdown; a no-op when it was never opened."""
+    global _driver, _schema_ready
+    if _driver is not None:
+        await _driver.close()
+    _driver, _schema_ready = None, False
+
+
+async def _ensure_schema(session: Any) -> None:
+    global _schema_ready
+    if _schema_ready:
+        return
+    for statement in _SCHEMA:
+        await session.run(statement)
+    _schema_ready = True
+
+
+def build_statements(
+    *,
+    tenant_id: str,
+    fleet_id: str | None,
+    memory_id: UUID,
+    entities: list[GraphEntity],
+    relations: list[GraphRelation],
+) -> list[tuple[str, dict[str, Any]]]:
+    """The Cypher that mirrors one memory's graph, in the order it must run."""
+    types = {e.id: ontology.entity_type(e.raw_type) for e in entities}
+    statements: list[tuple[str, dict[str, Any]]] = []
+
+    by_labels: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+    for e in entities:
+        by_labels[tuple(labels_for(types[e.id]))].append(
+            {"id": str(e.id), "name": e.name, "type": types[e.id]}
+        )
+    for labels, rows in by_labels.items():
+        statements.append(
+            (
+                "UNWIND $rows AS row "
+                "MERGE (e:Entity {id: row.id}) "
+                f"SET e:{':'.join(labels)}, e.tenant_id = $tenant_id, e.fleet_id = $fleet_id, "
+                "e.name = row.name, e.type = row.type",
+                {"rows": rows, "tenant_id": tenant_id, "fleet_id": fleet_id},
+            )
+        )
+
+    statements.append(
+        (
+            "MERGE (m:Memory {id: $memory_id}) "
+            "SET m.tenant_id = $tenant_id, m.fleet_id = $fleet_id "
+            "WITH m OPTIONAL MATCH (m)-[old:MENTIONS]->() DELETE old "
+            "WITH DISTINCT m UNWIND $rows AS row "
+            "MATCH (e:Entity {id: row.id}) "
+            "MERGE (m)-[r:MENTIONS]->(e) SET r.role = row.role",
+            {
+                "memory_id": str(memory_id),
+                "tenant_id": tenant_id,
+                "fleet_id": fleet_id,
+                "rows": [{"id": str(e.id), "role": e.role} for e in entities],
+            },
+        )
+    )
+
+    by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in relations:
+        if r.from_id not in types or r.to_id not in types:
+            continue
+        typed = ontology.relation(
+            str(r.from_id), r.raw_type, str(r.to_id), from_type=types[r.from_id], to_type=types[r.to_id]
+        )
+        by_type[typed.relation_type].append(
+            {"from_id": typed.from_entity, "to_id": typed.to_entity, "raw": typed.raw_type}
+        )
+    for relation_type, rows in by_type.items():
+        statements.append(
+            (
+                "UNWIND $rows AS row "
+                "MATCH (a:Entity {id: row.from_id}), (b:Entity {id: row.to_id}) "
+                f"MERGE (a)-[r:{relationship_type(relation_type)}]->(b) "
+                "ON CREATE SET r.tenant_id = $tenant_id, r.evidence = [], r.raw_types = [] "
+                "SET r.evidence = CASE WHEN $memory_id IN r.evidence THEN r.evidence "
+                "ELSE r.evidence + $memory_id END, "
+                "r.raw_types = CASE WHEN row.raw IN r.raw_types THEN r.raw_types "
+                "ELSE r.raw_types + row.raw END "
+                "SET r.weight = size(r.evidence)",
+                {"rows": rows, "tenant_id": tenant_id, "memory_id": str(memory_id)},
+            )
+        )
+    return statements
+
+
+async def mirror_extraction(
+    *,
+    tenant_id: str,
+    fleet_id: str | None,
+    memory_id: UUID,
+    entities: list[GraphEntity],
+    relations: list[GraphRelation],
+) -> bool:
+    """Write one memory's graph to Neo4j. True if written; never raises."""
+    if not enabled() or not entities:
+        return False
+    statements = build_statements(
+        tenant_id=tenant_id, fleet_id=fleet_id, memory_id=memory_id, entities=entities, relations=relations
+    )
+
+    async def _write(tx: Any) -> None:
+        for query, params in statements:
+            await tx.run(query, params)
+
+    try:
+        async with _get_driver().session(database=settings.neo4j_database) as session:
+            await _ensure_schema(session)
+            await session.execute_write(_write)
+    except Exception:
+        logger.warning("neo4j mirror failed for memory %s (non-fatal)", memory_id, exc_info=True)
+        return False
+    return True

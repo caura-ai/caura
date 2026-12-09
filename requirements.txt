@@ -48,6 +48,8 @@ cryptography>=50.0.2
 pyotp>=2.12.4
 # Capped as core-operations caps it (L-166).
 cachetools>=7.3.0,<8
+# The optional Neo4j graph core-api writes when NEO4J_URI is set.
+neo4j>=5.28,<7
 
 croniter>=6.2.4
 

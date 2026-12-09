@@ -91,6 +91,7 @@ from core_api.routes.stm import router as stm_router
 from core_api.routes.telemetry import router as telemetry_router
 from core_api.routes.usage import router as usage_router
 from core_api.routes.value import router as value_router
+from core_api.services import neo4j_graph
 from core_api.session_context import SessionHeaderMiddleware
 from core_api.tasks import cancel_all_tasks
 
@@ -410,10 +411,13 @@ async def _shut_down(
         from core_api.services.session_tracker import uninstall as uninstall_session_tracker
 
         shutdown_steps.append(uninstall_session_tracker(session_tracker))
+    # The Neo4j driver closes once the task drain above has settled the
+    # extractions that write through it; a no-op when NEO4J_URI is unset.
     shutdown_steps.extend(
         [
             event_bus.stop(),
             get_storage_client().close(),
+            neo4j_graph.close(),
         ]
     )
     for coro in shutdown_steps:
