@@ -47,7 +47,7 @@ from typing import Any
 import httpx
 from fastapi import HTTPException
 
-from core_api.clients.identity_token import fetch_auth_header
+from common.identity_token import fetch_auth_header
 from core_api.clients.storage_client import get_storage_client
 from core_api.config import settings
 from core_api.tasks import track_task

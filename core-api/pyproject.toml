@@ -42,7 +42,7 @@ dependencies = [
     "cryptography>=42.0",
     "pyotp>=2.9",
     "cachetools>=7.1.7",
-    # ``clients.identity_token`` and ``common.cloud_run_identity`` fetch Cloud
+    # ``common.identity_token`` and ``common.cloud_run_identity`` fetch Cloud
     # Run ID tokens through google.auth's requests transport. Declared rather
     # than left to google-cloud-aiplatform's transitive chain, as core-worker
     # and core-operations do.

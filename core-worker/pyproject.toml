@@ -22,11 +22,11 @@ dependencies = [
     # ``core-api`` so both services resolve to the same wheel and any
     # CVE / sec-fix lands together.
     "python-dateutil>=2.8,<3",
-    # CAURA-591/CAURA-595: ``clients.identity_token`` caches Cloud Run
+    # CAURA-591/CAURA-595: ``common.identity_token`` caches Cloud Run
     # ID tokens per audience via ``cachetools.TTLCache``. Same version
     # pin as ``core-api`` so both services share the wheel.
     "cachetools>=7.1.7",
-    # CAURA-591/CAURA-595: ``identity_token._fetch_blocking`` imports
+    # CAURA-591/CAURA-595: ``common.identity_token._fetch_blocking`` imports
     # ``requests`` for ``google.auth.transport.requests.Request``.
     # Declared explicitly so we don't rely on the [pubsub] extra's
     # transitive chain — if that chain ever breaks, the lazy import in

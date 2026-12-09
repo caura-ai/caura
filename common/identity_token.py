@@ -1,26 +1,31 @@
-"""Cloud Run identity token fetching (CAURA-591 Part B Y3, ported to worker).
+"""Cloud Run identity token fetching (CAURA-591 Part B, Y3).
 
-The core-worker calls ``core-storage-api`` (PATCH /memories/{id}) on every
-embed-request and enrich-request. In the SaaS deploy the storage service
-runs on Cloud Run with ``--no-allow-unauthenticated``, so the worker must
-present a Cloud Run ID token bound to the storage service URL as audience.
+Cloud Run services deployed with ``--no-allow-unauthenticated`` require
+callers to present an ID token for a specific audience (the target
+service URL). On Cloud Run the metadata server issues these tokens for
+free to workloads with a service account attached; ``google.auth``
+wraps the fetch.
 
-This is a near-verbatim port of ``core_api.clients.identity_token`` —
-same TTL caches, same per-audience locking, same lazy ``google.auth``
-import so the OSS / local-dev path (no creds available) cleanly returns
-``{}``. Two failure modes remain distinct:
+Used by core-api (storage client, session receipts, the collaboration
+bus) and core-worker (storage client). Each process gets its own copy of
+the module-level caches below, as it would from any import. Not to be
+confused with :mod:`common.cloud_run_identity`, which adds an opt-in
+``X-Serverless-Authorization`` token for self-hosted model backends.
 
-1. ``google.auth`` not importable → permanent no-creds env. Cache the
-   empty header at the full TTL so we don't re-attempt imports per call.
+Two failure modes get very different treatment:
+
+1. ``google.auth`` isn't importable → permanent "no credentials" env
+   (OSS install, local dev, tests). Cache the empty-header dict for
+   the full TTL so we don't re-attempt imports on every request.
 2. ``id_token.fetch_id_token(...)`` raised → could be a transient
-   metadata-server hiccup. Cache an empty dict for the 30 s cooldown
-   only so we recover quickly without stampeding the metadata server.
+   metadata-server hiccup. Cache an empty dict only for a brief
+   cooldown (~30 s) so we retry quickly but don't stampede the
+   metadata server mid-incident.
 
 The sync ``google.auth`` call is offloaded via ``asyncio.to_thread``
 so it doesn't block the event loop. Per-audience locks serialize
-concurrent refreshes for the same audience without preventing the
-worker's writer audience from blocking other audiences (none today,
-but reserved for future read-replica splits).
+concurrent refreshes for the same audience without preventing
+writer + reader tokens from being fetched in parallel.
 """
 
 from __future__ import annotations
@@ -42,9 +47,9 @@ _METADATA_SERVER_TIMEOUT_SECONDS = 5.0
 
 # Google ID tokens are valid for 1 hour; cache 50 min so a token is
 # never closer than 10 min to expiry when we send it. Max size 16 is
-# well above the 1 audience (storage writer) we actually have today.
-# Values are pre-built header dicts (or ``{}`` for permanent no-creds
-# envs) so callers don't pay the allocation per request.
+# well above the few audiences (storage writer + reader, the bus) we have. Values
+# are pre-built header dicts (or ``{}`` for permanent no-creds envs)
+# so callers don't pay the allocation per request.
 _cache: TTLCache[str, dict[str, str]] = TTLCache(maxsize=16, ttl=50 * 60)
 
 # Short-TTL negative cache for transient fetch failures. 30 s keeps
@@ -55,9 +60,9 @@ _cache: TTLCache[str, dict[str, str]] = TTLCache(maxsize=16, ttl=50 * 60)
 _failure_cache: TTLCache[str, bool] = TTLCache(maxsize=16, ttl=30)
 
 # Entries are never pruned — safe only because audiences are static
-# config values (storage writer URL from settings). Dynamic audiences
-# (blue/green deploys with shifting service URLs) would leak lock
-# objects and need an eviction hook.
+# config values (service URLs from settings). Dynamic audiences
+# (blue/green deploys with shifting service URLs, on-the-fly tenant
+# routing, etc.) would leak lock objects and need an eviction hook.
 _audience_locks: dict[str, asyncio.Lock] = {}
 
 

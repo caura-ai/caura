@@ -29,10 +29,10 @@ import httpx
 
 from common.constants import LIFECYCLE_STALE_ARCHIVE_WEIGHT, MEMORY_CONTENT_CHANGED
 from common.http_retry import with_connect_phase_retry, with_retry
+from common.identity_token import evict as _evict_id_token
+from common.identity_token import fetch_auth_header
 from common.storage_auth import is_storage_shared_secret_rejection
 from common.usage import per_tenant
-from core_worker.clients.identity_token import evict as _evict_id_token
-from core_worker.clients.identity_token import fetch_auth_header
 from core_worker.config import settings
 
 logger = logging.getLogger(__name__)

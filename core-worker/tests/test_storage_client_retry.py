@@ -28,8 +28,9 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from common import identity_token
 from common.http_retry import CONNECT_PHASE_MAX_ATTEMPTS
-from core_worker.clients import identity_token, storage_client
+from core_worker.clients import storage_client
 
 pytestmark = pytest.mark.asyncio
 

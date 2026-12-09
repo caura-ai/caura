@@ -17,12 +17,12 @@ from common import permanent_failure
 from common.constants import DOCUMENT_STATUS_CHANGED
 from common.events.lifecycle_purge_request import MEMORY_RETENTION_MAX_DAYS
 from common.http_retry import CONNECT_PHASE_MAX_ATTEMPTS, with_connect_phase_retry, with_retry
+from common.identity_token import evict as _evict_id_token
+from common.identity_token import fetch_auth_header
 from common.settings_version import SETTINGS_CHANGED
 from common.storage_auth import is_storage_shared_secret_rejection
 from common.usage import per_tenant
 from core_api.clients.defer_batch import DeferBatcher
-from core_api.clients.identity_token import evict as _evict_id_token
-from core_api.clients.identity_token import fetch_auth_header
 from core_api.config import settings
 from core_api.constants import STORAGE_CONNECT_TIMEOUT_SECONDS, STORAGE_READ_TIMEOUT_SECONDS
 from core_api.request_phase import phase

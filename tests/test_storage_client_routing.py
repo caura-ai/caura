@@ -320,7 +320,7 @@ def _patch_fetch(return_value: dict[str, str]):
     ``identity_token`` module and the reference the storage_client
     holds (it does ``from ... import fetch_auth_header``, which copies
     the reference at import time)."""
-    from core_api.clients import identity_token
+    from common import identity_token
     from core_api.clients import storage_client as sc_mod
 
     # Clear module-level state directly — no production test-helper
@@ -445,7 +445,7 @@ async def _run_auth_status_test(
     """Shared harness — seed a cached token, issue a request that
     gets ``status_code`` back, and assert whether the cache entry
     survived based on ``expect_evicted``."""
-    from core_api.clients import identity_token
+    from common import identity_token
     from core_api.clients.storage_client import CoreStorageClient
     from core_api.config import settings
 
