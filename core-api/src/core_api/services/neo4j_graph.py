@@ -26,8 +26,12 @@ when ``GRAPH_READ_BACKEND=neo4j``, through :func:`expand`, and falls back to
 Postgres whenever that raises.
 Nothing here can fail extraction: every error is logged and swallowed.
 
-Not mirrored yet: memory deletes and entity merges. A deleted memory's node
-and its evidence entries stay in Neo4j until that path is added.
+Deletes: a soft-deleted memory's node is marked ``deleted`` and recall skips
+an edge none of whose evidence is live, as Postgres does (M-92). Tenant and
+fleet purges remove their nodes. Mirrored from the storage client's
+id-carrying deletes (``soft_delete_memory``, ``soft_delete_by_ids``) and its
+purges. Not mirrored yet: deletes by filter or by run (storage returns only a
+count), quarantine, and entity merges.
 """
 
 from __future__ import annotations
@@ -85,6 +89,40 @@ def relationship_type(relation_type: str) -> str:
     if relation_type not in ontology.RELATION_TYPES:
         raise ValueError(f"not an ontology relation: {relation_type!r}")
     return relation_type.upper()
+
+
+async def _best_effort(what: str, query: str, params: dict[str, Any]) -> bool:
+    """Run one auto-commit query; True if it ran. Logs and swallows any error."""
+    if not enabled():
+        return False
+    try:
+        async with _get_driver().session(database=settings.neo4j_database) as session:
+            await (await session.run(query, params)).consume()
+    except Exception:
+        logger.warning("neo4j %s failed (non-fatal)", what, exc_info=True)
+        return False
+    return True
+
+
+async def mark_memories_deleted(tenant_id: str, memory_ids: list[str]) -> bool:
+    """Mirror a soft delete: recall stops walking edges only these memories assert."""
+    if not memory_ids:
+        return False
+    return await _best_effort(
+        "delete mirror",
+        "MATCH (m:Memory) WHERE m.id IN $ids AND m.tenant_id = $tenant_id SET m.deleted = true",
+        {"ids": [str(i) for i in memory_ids], "tenant_id": tenant_id},
+    )
+
+
+async def purge(tenant_id: str, fleet_id: str | None = None) -> bool:
+    """Mirror a tenant purge, or a fleet purge when ``fleet_id`` is given."""
+    return await _best_effort(
+        "purge mirror",
+        "MATCH (n) WHERE n.tenant_id = $tenant_id AND ($fleet_id IS NULL OR n.fleet_id = $fleet_id) "
+        "CALL { WITH n DETACH DELETE n } IN TRANSACTIONS OF 10000 ROWS",
+        {"tenant_id": tenant_id, "fleet_id": fleet_id},
+    )
 
 
 def _get_driver() -> Any:
@@ -219,11 +257,13 @@ async def mirror_extraction(
 
 
 # Both directions, as the Postgres expansion walks both. ``b:Entity`` leaves
-# out the Memory nodes, and with them MENTIONS edges.
+# out the Memory nodes, and with them MENTIONS edges. An edge is walked only
+# while some memory asserting it is not deleted (M-92).
 _EXPAND = (
     "MATCH (a:Entity)-[r]-(b:Entity) "
     "WHERE a.id IN $ids AND a.tenant_id = $tenant_id AND b.tenant_id = $tenant_id "
     "AND ($fleet_id IS NULL OR b.fleet_id IS NULL OR b.fleet_id = $fleet_id) "
+    "AND (size(r.evidence) = 0 OR EXISTS { MATCH (m:Memory) WHERE m.id IN r.evidence AND m.deleted IS NULL }) "
     "RETURN b.id AS id, type(r) AS type"
 )
 
@@ -246,8 +286,8 @@ async def expand(
     both directions, each entity kept at the hop it is first reached with the
     heaviest edge that reached it, and the frontier capped at
     ``GRAPH_MAX_EXPANDED_ENTITIES`` by (weight desc, id). A fleet keeps
-    neighbours in that fleet or in none. Unlike Postgres, edges whose only
-    evidence is a deleted memory are still walked: deletes are not mirrored.
+    neighbours in that fleet or in none. An edge whose every evidence memory
+    is marked deleted is skipped.
 
     Raises on any Neo4j error; the caller falls back to Postgres.
     """
