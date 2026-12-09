@@ -204,8 +204,31 @@ services:
       start_period: 60s
     # See docker-compose.yml for the optional GPU deploy block.
 
+  # Optional Neo4j knowledge graph, written beside the Postgres one. Start it
+  # with ``--profile neo4j`` and set NEO4J_URI=bolt://neo4j:7687 plus
+  # NEO4J_PASSWORD in .env (see .env.example). Browser: http://localhost:7474
+  neo4j:
+    image: neo4j:5.26-community@sha256:11840c0d05d796e092205eea604aec64d447e3f259fb7bde105d0adc14c8dd4f
+    profiles: ["neo4j"]
+    environment:
+      # Neo4j refuses to start on an empty password, so set NEO4J_PASSWORD first.
+      NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD:-}"
+    ports:
+      # Loopback, like redis above.
+      - "127.0.0.1:${NEO4J_HTTP_PORT:-7474}:7474"
+      - "127.0.0.1:${NEO4J_BOLT_PORT:-7687}:7687"
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
 volumes:
   pgdata:
   redis_data:
   storage_secret:
   tei_cache:
+  neo4j_data:

@@ -530,6 +530,14 @@ class Settings(BaseSettings, StorageSecretSettings):
     collaboration_api_url: str = ""
     collaboration_system_send_secret: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
     core_storage_api_url: str = "http://localhost:8002"
+    # The Neo4j knowledge graph, written BESIDE the Postgres one: extraction
+    # mirrors each memory's entities and typed relations into it after the
+    # Postgres writes succeed. Empty URI (the default) -> off, and the driver is
+    # never imported. A Neo4j failure is logged and never fails extraction.
+    neo4j_uri: str = ""
+    neo4j_user: str = "neo4j"
+    neo4j_password: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
+    neo4j_database: str = "neo4j"
 
     @model_validator(mode="after")
     def resolve_admin_api_key(self) -> Self:
