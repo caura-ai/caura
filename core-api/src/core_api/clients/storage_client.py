@@ -26,6 +26,7 @@ from core_api.clients.defer_batch import DeferBatcher
 from core_api.config import settings
 from core_api.constants import STORAGE_CONNECT_TIMEOUT_SECONDS, STORAGE_READ_TIMEOUT_SECONDS
 from core_api.request_phase import phase
+from core_api.services import neo4j_graph
 
 logger = logging.getLogger(__name__)
 
@@ -1006,7 +1007,10 @@ class CoreStorageClient:
         reached other tenants' rows. Positional and non-defaulted so a caller
         cannot omit it and quietly get the old behaviour back.
         """
-        return await self._delete(f"/memories/{memory_id}", tenant_id=tenant_id)
+        deleted = await self._delete(f"/memories/{memory_id}", tenant_id=tenant_id)
+        if deleted:
+            await neo4j_graph.mark_memories_deleted(tenant_id, [memory_id])
+        return deleted
 
     async def drop_memory(self, memory_id: str, tenant_id: str) -> bool:
         """A governance drop: soft-delete one memory and clear its text.
@@ -1507,6 +1511,7 @@ class CoreStorageClient:
         layer — a repeat call for an already-purged tenant returns zeros.
         """
         result = await self._post("/purge/tenant-data", {"tenant_id": tenant_id})
+        await neo4j_graph.purge(tenant_id)
         return result.get("deleted", {})  # type: ignore[union-attr,return-value]
 
     async def purge_fleet_data(self, tenant_id: str, fleet_id: str) -> dict[str, int]:
@@ -1516,6 +1521,7 @@ class CoreStorageClient:
         storage layer — a repeat call for an already-purged fleet returns zeros.
         """
         result = await self._post("/purge/fleet-data", {"tenant_id": tenant_id, "fleet_id": fleet_id})
+        await neo4j_graph.purge(tenant_id, fleet_id)
         return result.get("deleted", {})  # type: ignore[union-attr,return-value]
 
     async def count_tenant_data(self, tenant_id: str) -> dict[str, int]:
@@ -1856,6 +1862,9 @@ class CoreStorageClient:
     async def soft_delete_by_ids(self, tenant_id: str, ids: list[str]) -> int:
         """Soft-delete live memories by id (tenant-scoped); returns count."""
         result = await self._post("/memories/soft-delete-by-ids", {"tenant_id": tenant_id, "ids": ids})
+        # Every id, not only the ones this call deleted: one already deleted is
+        # deleted in Neo4j too. A no-op unless NEO4J_URI is set; never raises.
+        await neo4j_graph.mark_memories_deleted(tenant_id, ids)
         return (result or {}).get("deleted", 0)  # type: ignore[union-attr]
 
     async def list_memories_by_filters(self, data: dict) -> list[dict]:

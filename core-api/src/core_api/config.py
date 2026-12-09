@@ -530,6 +530,21 @@ class Settings(BaseSettings, StorageSecretSettings):
     collaboration_api_url: str = ""
     collaboration_system_send_secret: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
     core_storage_api_url: str = "http://localhost:8002"
+    # The Neo4j knowledge graph, written BESIDE the Postgres one: extraction
+    # mirrors each memory's entities and typed relations into it after the
+    # Postgres writes succeed. Empty URI (the default) -> off, and the driver is
+    # never imported. A Neo4j failure is logged and never fails extraction.
+    neo4j_uri: str = ""
+    neo4j_user: str = "neo4j"
+    neo4j_password: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
+    neo4j_database: str = "neo4j"
+    # Which store recall's graph expansion reads. "neo4j" needs NEO4J_URI (checked
+    # at startup) and falls back to Postgres per call when Neo4j errors.
+    graph_read_backend: Literal["postgres", "neo4j"] = "postgres"
+    # How often core-api reconciles Neo4j's memory liveness with Postgres
+    # (services/neo4j_sweep.py): the deletes and quarantines the client cannot
+    # mirror directly. Runs only when NEO4J_URI is set.
+    neo4j_sweep_interval_seconds: int = Field(default=900, ge=60)
 
     @model_validator(mode="after")
     def resolve_admin_api_key(self) -> Self:
@@ -621,6 +636,12 @@ class Settings(BaseSettings, StorageSecretSettings):
     platform_embedding_provider: str = ""  # "openai" | "" (disabled)
     platform_embedding_api_key: SecretStr = SecretStr("")  # OpenAI: API key for embeddings
     platform_embedding_model: str = ""  # e.g. "text-embedding-3-small"
+
+    @model_validator(mode="after")
+    def _neo4j_reads_need_neo4j(self) -> "Settings":
+        if self.graph_read_backend == "neo4j" and not self.neo4j_uri:
+            raise ValueError("GRAPH_READ_BACKEND=neo4j requires NEO4J_URI")
+        return self
 
     @model_validator(mode="after")
     def _prefer_the_new_api_key_name(self) -> "Settings":

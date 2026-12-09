@@ -27,6 +27,7 @@ from core_api.constants import (
     MIN_ENTITY_NAME_LENGTH,
 )
 from core_api.schemas import RelationUpsert
+from core_api.services import neo4j_graph
 from core_api.services.abbreviations import defined_abbreviations, initials, looks_like_abbreviation
 from core_api.services.audit_service import log_action
 from core_api.services.background_retry import defer_work
@@ -688,6 +689,41 @@ async def _embed_names(names: list[str], tenant_cfg: Any) -> list[list[float] | 
         else:
             embedded.append(result)
     return embedded
+
+
+async def _mirror_to_neo4j(
+    memory_id: UUID,
+    tenant_id: str,
+    fleet_id: str | None,
+    filtered: list[tuple[str, str, str]],
+    name_to_id: dict[str, UUID],
+    key_to_id: dict[str, UUID],
+    relations: list,
+) -> None:
+    """Hand the graph just written to Postgres to the Neo4j mirror (never raises).
+
+    Entities are the ones that got a Postgres id, once each; relations resolve
+    their endpoints the way ``_upsert_one`` does, and an edge with an endpoint
+    that did not resolve is left out, as it is in Postgres.
+    """
+    entities: dict[UUID, neo4j_graph.GraphEntity] = {}
+    for name, entity_type, role in filtered:
+        entity_id = name_to_id.get(name)
+        if entity_id is not None and entity_id not in entities:
+            entities[entity_id] = neo4j_graph.GraphEntity(entity_id, name, entity_type, role)
+    edges: list[neo4j_graph.GraphRelation] = []
+    for rel in relations:
+        from_id = name_to_id.get(rel.from_entity) or key_to_id.get(canonical_match_key(rel.from_entity))
+        to_id = name_to_id.get(rel.to_entity) or key_to_id.get(canonical_match_key(rel.to_entity))
+        if from_id and to_id:
+            edges.append(neo4j_graph.GraphRelation(from_id, rel.relation_type, to_id))
+    await neo4j_graph.mirror_extraction(
+        tenant_id=tenant_id,
+        fleet_id=fleet_id,
+        memory_id=memory_id,
+        entities=list(entities.values()),
+        relations=edges,
+    )
 
 
 @scoped("entity-extraction", tenant="tenant_id", agent="agent_id", fleet="fleet_id", background=True)
@@ -1380,6 +1416,10 @@ async def process_entity_extraction(
         # is counted as a failure, which is what it is.
         rel_count = sum(1 for o in outcomes if o is True)
         rel_failed = sum(1 for o in outcomes if o is not True and o is not None)
+        if neo4j_graph.enabled():
+            await _mirror_to_neo4j(
+                memory_id, tenant_id, fleet_id, filtered, name_to_id, key_to_id, graph.relations
+            )
         if rel_failed:
             # Surfaced as its own line so a partial graph is visible as a
             # COUNT rather than N scattered warnings — a spike here means the
