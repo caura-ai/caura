@@ -8,7 +8,7 @@ from urllib.parse import quote
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from common.storage_auth import read_shared_secret_file
+from common.storage_auth import StorageSecretSettings
 from core_storage_api.db_tls import is_deployed_environment, tls_connect_args
 
 # The "local-dev compatibility default" this preserved is retired: the whole
@@ -27,7 +27,7 @@ def _alloydb_database_url(*, host: str, port: int, user: str, password: str, dat
     )
 
 
-class Settings(BaseSettings):
+class Settings(BaseSettings, StorageSecretSettings):
     # ``extra="ignore"`` mirrors core-api/core-worker so a shared monorepo
     # ``.env`` file (e.g. with OPENAI_API_KEY for core-api) doesn't fail
     # this service's ``Settings()`` construction at import time. Without
@@ -187,22 +187,13 @@ class Settings(BaseSettings):
     # migrations, skips write routes, and uses the read-pool URL as
     # its primary connection.
     core_storage_role: Literal["writer", "reader", "hybrid"] = "hybrid"
-    # Internal caller credential. Empty is deliberately not an auth bypass:
-    # the middleware rejects every HTTP request until a value is configured.
-    core_storage_shared_secret: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
-    core_storage_shared_secret_file: str = ""
+    # The internal caller credential, ``core_storage_shared_secret``, comes from
+    # ``StorageSecretSettings``. Empty is deliberately not an auth bypass: the
+    # middleware rejects every HTTP request until a value is configured.
     # ``GET /_debug/pg_locks`` (contention triage) answers only when this is on
     # (L-75). Off by default: it reads session state from pg_stat_activity, so
     # turn it on for a load test or an incident and back off afterwards.
     core_storage_debug_endpoints: bool = False
-
-    @model_validator(mode="after")
-    def resolve_core_storage_shared_secret(self) -> Settings:
-        if not self.core_storage_shared_secret.get_secret_value():
-            self.core_storage_shared_secret = SecretStr(
-                read_shared_secret_file(self.core_storage_shared_secret_file)
-            )
-        return self
 
     # Logging
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"

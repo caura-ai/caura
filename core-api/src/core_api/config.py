@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings
 
 from common.embedding._registry import DEFAULT_LOCAL_EMBEDDING_MODEL
 from common.provider_names import DEFAULT_EMBEDDING_PROVIDER
-from common.storage_auth import read_shared_secret_file
+from common.storage_auth import StorageSecretSettings, read_shared_secret_file
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +26,7 @@ PLATFORM_REQUEST_CEILING_SECONDS = 120.0
 # POSTGRES_PASSWORD, POSTGRES_DB) so the same ``.env`` works for both
 # the database container and the app. Legacy ``ALLOYDB_*`` aliases are
 # accepted for back-compat and will be dropped in a future major.
-class Settings(BaseSettings):
+class Settings(BaseSettings, StorageSecretSettings):
     # NOTE: core-api holds no DB connection — all database access goes through
     # core-storage-api over HTTP (rule 6440b9a6). The former ``postgres_*`` /
     # ``db_pool_*`` settings + ``database_url`` were removed with the engine.
@@ -530,16 +530,6 @@ class Settings(BaseSettings):
     collaboration_api_url: str = ""
     collaboration_system_send_secret: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
     core_storage_api_url: str = "http://localhost:8002"
-    core_storage_shared_secret: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
-    core_storage_shared_secret_file: str = ""
-
-    @model_validator(mode="after")
-    def resolve_core_storage_shared_secret(self) -> Self:
-        if not self.core_storage_shared_secret.get_secret_value():
-            self.core_storage_shared_secret = SecretStr(
-                read_shared_secret_file(self.core_storage_shared_secret_file)
-            )
-        return self
 
     @model_validator(mode="after")
     def resolve_admin_api_key(self) -> Self:
