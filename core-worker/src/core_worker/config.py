@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from common.storage_auth import read_shared_secret_file
+from common.storage_auth import StorageSecretSettings
 
 
-class Settings(BaseSettings):
+class Settings(BaseSettings, StorageSecretSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     environment: Literal["development", "production", "sandbox"] = "development"
@@ -25,16 +25,6 @@ class Settings(BaseSettings):
     # docker-compose gives the OSS storage; this repo's compose does not run
     # the worker, so set CORE_STORAGE_API_URL wherever you run it.
     core_storage_api_url: str = "http://oss-core-storage-api:8002"
-    core_storage_shared_secret: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
-    core_storage_shared_secret_file: str = ""
-
-    @model_validator(mode="after")
-    def resolve_core_storage_shared_secret(self) -> Settings:
-        if not self.core_storage_shared_secret.get_secret_value():
-            self.core_storage_shared_secret = SecretStr(
-                read_shared_secret_file(self.core_storage_shared_secret_file)
-            )
-        return self
 
     # NO event-bus fields here, deliberately. ``EVENT_BUS_BACKEND``,
     # ``GCP_PROJECT_ID`` and ``EVENT_BUS_SUBSCRIPTION_PREFIX`` are read from the
