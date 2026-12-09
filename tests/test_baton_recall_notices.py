@@ -223,7 +223,9 @@ async def test_bus_state_reads_the_receivers_own_row(a_bus, monkeypatch):
         "AsyncClient",
         lambda **kw: real(transport=httpx.MockTransport(handler), **kw),
     )
-    monkeypatch.setattr(bn, "_bus_secret", lambda: "s3cret")
+    monkeypatch.setattr(
+        "core_api.services.correction_sender._bus_secret", lambda: "s3cret"
+    )
     assert await bn._bus_state("t-1", "a", "b-1") == "replied"
     (req,) = seen
     assert str(req.url).startswith("http://bus.test/api/v1/bus/system/batons/b-1?")
