@@ -24,6 +24,7 @@ from datetime import datetime
 from uuid import UUID
 
 from core_api.clients.storage_client import get_storage_client
+from core_api.config import settings
 from core_api.constants import (
     ENTITY_LOOKUP_MAX_MATCHES,
     FTS_WEIGHT_BOOSTED,
@@ -40,6 +41,7 @@ from core_api.pipeline.steps.search.retrieval_types import (
 )
 from core_api.schemas import EntityLinkOut
 from core_api.search_trim import is_derived_fanout_row
+from core_api.services import neo4j_graph
 from core_api.services.entity_tokens import extract_entity_tokens
 
 _GRAPH_HOP_BOOST_FALLBACK = GRAPH_HOP_BOOST[max(GRAPH_HOP_BOOST)]
@@ -480,19 +482,27 @@ class ClassifyQuery:
         """Call expand_graph per fleet in parallel, merge by keeping lowest hop."""
         ids_to_expand = fleet_ids if fleet_ids else [None]
 
+        async def _expand_one(fid: str | None) -> dict:
+            # GRAPH_READ_BACKEND=neo4j reads the Neo4j graph; any error there
+            # falls back to the Postgres expansion for this fleet.
+            if settings.graph_read_backend == "neo4j":
+                try:
+                    hops = await neo4j_graph.expand(seed_ids, tenant_id, fid, max_hops)
+                    return {str(eid): {"hop": h, "weight": w} for eid, (h, w) in hops.items()}
+                except Exception:
+                    logger.warning("neo4j graph expansion failed; using Postgres", exc_info=True)
+            return await sc.expand_graph(  # type: ignore[attr-defined]
+                {
+                    "seed_entity_ids": [str(eid) for eid in seed_ids],
+                    "tenant_id": tenant_id,
+                    "fleet_id": fid,
+                    "max_hops": max_hops,
+                    "use_union": use_union,
+                }
+            )
+
         results = await asyncio.gather(
-            *(
-                sc.expand_graph(
-                    {
-                        "seed_entity_ids": [str(eid) for eid in seed_ids],
-                        "tenant_id": tenant_id,
-                        "fleet_id": fid,
-                        "max_hops": max_hops,
-                        "use_union": use_union,
-                    }
-                )
-                for fid in ids_to_expand
-            ),
+            *(_expand_one(fid) for fid in ids_to_expand),
             return_exceptions=True,
         )
 
