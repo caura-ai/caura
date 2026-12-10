@@ -10,6 +10,27 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [3.57.0](https://github.com/caura-ai/caura/compare/backend-v3.56.13...backend-v3.57.0) (2026-12-10)
+
+
+### Features
+
+* graph ontology, and a Neo4j graph beside Postgres ([#2582](https://github.com/caura-ai/caura/issues/2582)) ([3552659](https://github.com/caura-ai/caura/commit/3552659b10689c328134e9ccc4f8f2bb72bc8487))
+
+
+### Dependencies
+
+* Bump the "weekly" group with 5 updates across multiple ecosystems ([#2591](https://github.com/caura-ai/caura/issues/2591)) ([002f1cf](https://github.com/caura-ai/caura/commit/002f1cf5b56d9b33097950977338a823d7ffa04d))
+
+
+### Code Refactoring
+
+* **core-api:** build the collaboration-bus headers in one place ([#2577](https://github.com/caura-ai/caura/issues/2577)) ([639ab17](https://github.com/caura-ai/caura/commit/639ab17af2c66416506c485fec78630dd82b52e9))
+* **core-api:** remove six unused definitions ([#2575](https://github.com/caura-ai/caura/issues/2575)) ([a6b219a](https://github.com/caura-ai/caura/commit/a6b219ab0e13a66d8b5a1b2dd1a10303d13cadbf))
+* **core-api:** share one require_tenant for STM and skills inbox ([#2576](https://github.com/caura-ai/caura/issues/2576)) ([a8a6c79](https://github.com/caura-ai/caura/commit/a8a6c7933733fd788072017a83f6be16959ebd91))
+* declare the storage shared secret once for all three services ([#2579](https://github.com/caura-ai/caura/issues/2579)) ([f659307](https://github.com/caura-ai/caura/commit/f659307c5679bb0f6f2b6d84ce4b484fe6718a57))
+* share one Cloud Run ID-token client between core-api and core-worker ([#2578](https://github.com/caura-ai/caura/issues/2578)) ([deffb12](https://github.com/caura-ai/caura/commit/deffb126d4351c78cb2877c109840f9073fb462a))
+
 ## [3.56.13](https://github.com/caura-ai/caura/compare/backend-v3.56.12...backend-v3.56.13) (2026-12-08)
 
 
