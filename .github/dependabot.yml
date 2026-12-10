@@ -123,22 +123,27 @@ updates:
   # uv (not pip): these services install FROZEN from their committed uv.lock, so only the
   # uv ecosystem bumps the lock and pyproject together (pip would leave the lock stale).
   #
-  # One entry per service, not one entry with four directories: each entry is one job,
-  # and a job that runs for 55 minutes is cancelled. `allow` below makes a job check every
-  # package in the service's uv.lock, at 14 to 19 seconds a package. As one entry that
-  # was 409 packages on 2026-12-07, about two hours. Every run from 2026-10-21, when
-  # `allow` was added (#2131), to 2026-12-07 was cancelled, 12 in a row, so the services
-  # got no version updates in that time. In the last of them /core-api (131 packages) took
-  # 38 minutes on its own.
-  #
-  # If a service's own job starts being cancelled, drop `allow` from that entry. Do not
-  # merge the entries back. Check with:
+  # One entry per service, not one entry with four directories: each entry is one job
+  # with its own limit, and Dependabot cancels a job at 55 minutes. As one entry with
+  # `allow: dependency-type: all` (#2131, 2026-10-21) it was 409 packages at 14 to 19
+  # seconds each, about two hours, and every run from 2026-10-21 to 2026-12-07 was
+  # cancelled, 12 in a row. Keep them split. Check the jobs with:
   #   gh run list --repo caura-ai/caura --event dynamic --limit 40
   #
+  # NO `allow` on any of the four, on purpose. The default is the dependencies
+  # pyproject.toml names. `allow: dependency-type: all` made every package in a uv.lock a
+  # candidate: the job ran one `uv lock --upgrade-package <name>==<latest>` per package
+  # and stacked the results. The weekly pull request of 2026-12-09 (#2587) changed 89, 60,
+  # 80 and 54 packages in the four locks, and its text named 13. Without `allow`, a
+  # transitive-only pin (certifi was the reason for it) moves only when a direct update
+  # needs it, or by hand with `uv lock --upgrade-package <name>`; security updates are
+  # off (see the header).
+  # Either way uv picks the versions it pulls in, and the cooldown does not apply to
+  # them: #2587 locked google-cloud-bigquery 3.47.1 six days after its release, because
+  # python-dateutil 4.0.0 requires it.
+  #
   # The four entries differ only in the directory, the label and /core-api's `ignore`.
-  # In all of them:
-  #   * `allow` keeps transitive lockfile pins (for example certifi) current too.
-  #   * There is deliberately no `versioning-strategy` — see the header before adding one.
+  # There is deliberately no `versioning-strategy` in any of them — see the header.
   #
   # A trap in all four: a dependency that pyproject.toml writes with an extra, such as
   # `uvicorn[standard]` or `sqlalchemy[asyncio]`. uv.lock names it without the extra, so
@@ -152,8 +157,6 @@ updates:
   # and move the package by hand.
   - package-ecosystem: "uv"
     directory: "/core-api"
-    allow:
-      - dependency-type: "all"
     patterns: ["*"]
     multi-ecosystem-group: "weekly"
     cooldown:
@@ -184,8 +187,6 @@ updates:
 
   - package-ecosystem: "uv"
     directory: "/core-storage-api"
-    allow:
-      - dependency-type: "all"
     patterns: ["*"]
     multi-ecosystem-group: "weekly"
     cooldown:
@@ -195,8 +196,6 @@ updates:
 
   - package-ecosystem: "uv"
     directory: "/core-worker"
-    allow:
-      - dependency-type: "all"
     patterns: ["*"]
     multi-ecosystem-group: "weekly"
     cooldown:
@@ -206,8 +205,6 @@ updates:
 
   - package-ecosystem: "uv"
     directory: "/core-operations"
-    allow:
-      - dependency-type: "all"
     patterns: ["*"]
     multi-ecosystem-group: "weekly"
     cooldown:
