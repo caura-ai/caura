@@ -150,6 +150,7 @@ def _review(
     scripts.mkdir()
     for name in (
         "claude_pr_review.sh",
+        "claude_review_diff.py",
         "claude_review_output.py",
         "claude_review_proxy.py",
     ):
