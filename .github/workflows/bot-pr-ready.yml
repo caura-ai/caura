@@ -5,10 +5,11 @@
 # (release-please's release pull requests). Nothing tells the reviewer when one
 # has turned green. .github/scripts/bot_pr_ready.py comments once on each open
 # pull request a GitHub App opened from a branch here, when its head commit is
-# green, mentioning REVIEWER: to approve it, or to decide what it asks. It
-# never approves, marks a draft ready or merges. The daily Bot PR digest
-# (bot-pr-digest.yml in caura-enterprise) is separate: one Slack message across
-# repositories, this one among them.
+# green, mentioning REVIEWER: to approve it (or to merge it, if it is already
+# approved at that commit), or to decide what it asks. It never approves, marks
+# a draft ready or merges. The daily Bot PR digest (bot-pr-digest.yml in
+# caura-enterprise) is separate: one Slack message across repositories, this one
+# among them.
 #
 # Dependabot approve (dependabot-approve.yml) is separate too. Once
 # DEPENDABOT_APPROVE_MODE is `on`, it approves green Dependabot pull requests,
