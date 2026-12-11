@@ -22,7 +22,9 @@ GEMINI_DEFAULT_MODEL = os.environ.get(
 # OpenAI's chat-completions base URL — used by ``OpenAILLMProvider``
 # (and for openrouter / anthropic compat where the API mirrors OpenAI's
 # shape, with the base URL swapped via tenant-config override).
-OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
+OPENAI_CHAT_BASE_URL = (
+    os.environ.get("OPENAI_CHAT_BASE_URL") or "https://api.openai.com/v1"
+)
 
 
 def openai_chat_base_url() -> str:
