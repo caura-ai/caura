@@ -15,9 +15,11 @@ branch in this repository. Each open one whose head commit is green gets one
 comment that mentions the reviewer: to approve it, or to decide the questions
 under its "Decision needed" heading (the security fixers' pull requests carry
 one). Green means at least one check run, every latest check run completed as
-success, neutral or skipped, and no commit status other than success. The
-comment carries a marker, so a pull request is tagged once; a later push does
-not tag again.
+success, neutral or skipped, and no commit status other than success. If the
+head commit is already approved and nobody's latest review asks for changes,
+the comment asks to merge it instead: a bot may approve before a person looks.
+The comment carries a marker, so a pull request is tagged once; a later push
+does not tag again, and an approval that comes after the tag does not change it.
 
 It only reads and comments. It never approves, marks a draft ready or merges.
 
@@ -38,6 +40,7 @@ API = "https://api.github.com"
 COMMENTER = "github-actions[bot]"
 MARKER = "<!-- bot-pr-ready -->"
 GREEN = frozenset({"success", "neutral", "skipped"})
+VERDICTS = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPO = re.compile(r"caura-ai/[A-Za-z0-9._-]+")
 FINDING = re.compile(r"(?m)^### ([A-Z0-9]+-[0-9]+)\s*$")
@@ -69,6 +72,23 @@ def is_green(check_runs: list[dict], status: dict) -> bool:
     return all(s.get("state") == "success" for s in status.get("statuses") or [])
 
 
+def is_approved(reviews: list[dict], sha: str) -> bool:
+    """Approved at this head commit, and nobody's standing verdict asks for changes.
+
+    Each reviewer's latest approval, change request or dismissal is their verdict;
+    a comment does not replace it. An approval of an earlier commit does not count.
+    """
+    verdicts: dict[str, str] = {}
+    for review in reviews:
+        login, state = (review.get("user") or {}).get("login"), review.get("state")
+        if login and state in VERDICTS:
+            verdicts[login] = state
+    if "CHANGES_REQUESTED" in verdicts.values():
+        return False
+    approvals = (r for r in reviews if r.get("state") == "APPROVED")
+    return any(r.get("commit_id") == sha for r in approvals)
+
+
 def decision_ids(body: str) -> list[str]:
     """The findings listed under the body's "Decision needed" heading."""
     _, found, rest = body.partition("\n## Decision needed")
@@ -85,19 +105,28 @@ def already_tagged(comments: list[dict]) -> bool:
     )
 
 
-def comment_for(pr: dict, reviewer: str) -> str:
-    """The tag. Only ids and the reviewer's login: no text from the pull request."""
+def comment_for(pr: dict, reviewer: str, *, approved: bool = False) -> str:
+    """The tag. Only ids and the reviewer's login: no text from the pull request.
+
+    A draft cannot be merged, so its tag reads the same approved or not.
+    """
     ids = decision_ids(str(pr.get("body") or ""))
     asks = ", ".join(ids)
+    state = "CI is green."
     if ids and pr.get("draft"):
         ask = f"Please decide {asks} (see Decision needed)."
-    elif ids:
-        ask = f"Please review and approve, and decide {asks} (see Decision needed)."
     elif pr.get("draft"):
         ask = "Please review this draft."
+    elif approved:
+        state = "CI is green and it is approved."
+        ask = "Please merge it."
+        if ids:
+            ask = f"Please decide {asks} (see Decision needed), then merge it."
+    elif ids:
+        ask = f"Please review and approve, and decide {asks} (see Decision needed)."
     else:
         ask = "Please review and approve."
-    return f"@{reviewer} CI is green. {ask}\n\n{MARKER}"
+    return f"@{reviewer} {state} {ask}\n\n{MARKER}"
 
 
 # --------------------------------------------------------------------------- GitHub
@@ -170,7 +199,8 @@ def run(gh: GitHub, reviewer: str, *, dry_run: bool) -> int:
             if already_tagged(gh.pages(f"/issues/{number}/comments")):
                 print(f"#{number}: already tagged")
                 continue
-            body = comment_for(pr, reviewer)
+            approved = is_approved(gh.pages(f"/pulls/{number}/reviews"), sha)
+            body = comment_for(pr, reviewer, approved=approved)
             if dry_run:
                 print(f"#{number}: would comment: {body.splitlines()[0]}")
                 continue

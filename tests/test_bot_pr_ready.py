@@ -135,17 +135,91 @@ def test_the_comment_carries_only_ids_from_the_body() -> None:
     assert sfr.decision_ids("## What changed\n\n### ENT2-1\n") == []
 
 
+# --------------------------------------------------------------------------- approved
+HEAD = f"{7:040x}"
+
+
+def review(login: str, state: str, sha: str = HEAD) -> dict:
+    return {"user": {"login": login}, "state": state, "commit_id": sha}
+
+
+@pytest.mark.parametrize(
+    ("reviews", "approved"),
+    [
+        ([review("a", "APPROVED")], True),
+        ([], False),
+        ([review("a", "COMMENTED")], False),
+        # An approval of an earlier commit does not count; a dismissed one never does.
+        ([review("a", "APPROVED", sha="0" * 40)], False),
+        ([review("a", "DISMISSED")], False),
+        # Anyone's standing change request outweighs an approval.
+        ([review("a", "APPROVED"), review("b", "CHANGES_REQUESTED")], False),
+        ([review("a", "CHANGES_REQUESTED"), review("a", "APPROVED")], True),
+        ([review("a", "APPROVED"), review("a", "CHANGES_REQUESTED")], False),
+        # A comment does not replace a verdict; a dismissal does.
+        ([review("a", "APPROVED"), review("a", "COMMENTED")], True),
+        (
+            [
+                review("b", "CHANGES_REQUESTED"),
+                review("b", "COMMENTED"),
+                review("a", "APPROVED"),
+            ],
+            False,
+        ),
+        ([review("b", "DISMISSED"), review("a", "APPROVED")], True),
+        (
+            [
+                review("b", "CHANGES_REQUESTED"),
+                review("b", "DISMISSED"),
+                review("a", "APPROVED"),
+            ],
+            True,
+        ),
+        ([{"user": None, "state": "CHANGES_REQUESTED"}, review("a", "APPROVED")], True),
+    ],
+)
+def test_approved_means_approved_at_the_head_and_nobody_objects(
+    reviews: list[dict], approved: bool
+) -> None:
+    assert sfr.is_approved(reviews, HEAD) is approved
+
+
+def test_an_approved_pull_request_is_asked_to_be_merged() -> None:
+    plain = sfr.comment_for(bot_pr(), "erni-a", approved=True)
+    assert (
+        plain.splitlines()[0]
+        == "@erni-a CI is green and it is approved. Please merge it."
+    )
+    both = sfr.comment_for(bot_pr(body=DECISION_BODY), "erni-a", approved=True)
+    assert both.splitlines()[0] == (
+        "@erni-a CI is green and it is approved. "
+        "Please decide ENT2-394 (see Decision needed), then merge it."
+    )
+    # A draft cannot be merged: approved or not, it reads the same.
+    for body in (DECISION_BODY, bot_pr()["body"]):
+        draft = bot_pr(draft=True, body=body)
+        assert sfr.comment_for(draft, "erni-a", approved=True) == sfr.comment_for(
+            draft, "erni-a"
+        )
+    assert sfr.MARKER in plain and sfr.MARKER in both
+
+
 # --------------------------------------------------------------------------- a run
 class FakeGitHub:
-    def __init__(self, prs: list[dict], green: set[int], comments=None) -> None:
+    def __init__(
+        self, prs: list[dict], green: set[int], comments=None, reviews=None
+    ) -> None:
         self.repo, self.prs, self.green = REPO, prs, green
         self.comments: dict[int, list[dict]] = comments or {}
+        self.reviews: dict[int, list[dict]] = reviews or {}
         self.posted: list[tuple[int, str]] = []
 
     def _number(self, sha: str) -> int:
         return int(sha, 16)
 
     def pages(self, path: str, key: str | None = None) -> list[dict]:
+        if path.endswith("/reviews"):
+            return self.reviews.get(int(path.split("/")[2]), [])
         if path.startswith("/pulls"):
             return self.prs
         if path.endswith("/check-runs"):
@@ -184,6 +258,22 @@ def test_a_run_tags_each_green_pull_request_once() -> None:
     gh.posted.clear()
     assert sfr.run(gh, "erni-a", dry_run=False) == 0
     assert gh.posted == []
+
+
+def test_a_run_asks_to_merge_only_what_is_approved_at_its_head() -> None:
+    approved_at = {n: [review("eldad", "APPROVED", sha=f"{n:040x}")] for n in (1, 3)}
+    # 2 was approved at an earlier commit; 3 is a draft.
+    reviews = {**approved_at, 2: [review("eldad", "APPROVED", sha="0" * 40)]}
+    gh = FakeGitHub(
+        [bot_pr(1), bot_pr(2), bot_pr(3, draft=True)], {1, 2, 3}, reviews=reviews
+    )
+    assert sfr.run(gh, "erni-a", dry_run=False) == 0
+    first = {n: body.splitlines()[0] for n, body in gh.posted}
+    assert first == {
+        1: "@erni-a CI is green and it is approved. Please merge it.",
+        2: "@erni-a CI is green. Please review and approve.",
+        3: "@erni-a CI is green. Please review this draft.",
+    }
 
 
 def test_a_person_quoting_the_marker_does_not_stop_the_tag() -> None:
