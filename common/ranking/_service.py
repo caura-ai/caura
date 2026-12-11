@@ -161,7 +161,12 @@ async def get_ranking(
     if provider is None:
         return None
 
-    for attempt in range(1, RANK_RETRY_ATTEMPTS + 1):
+    # A retry budget below 1 (RANK_RETRY_ATTEMPTS=0 reads naturally as "no
+    # retry", i.e. one attempt) would skip the loop entirely: no provider call,
+    # a recorded failure and "failed after 0 attempt(s)" at ERROR on every
+    # search. At least one attempt always runs.
+    retry_attempts = max(1, RANK_RETRY_ATTEMPTS)
+    for attempt in range(1, retry_attempts + 1):
         try:
             scores = await asyncio.wait_for(
                 provider.rank(query, candidates), timeout=RANK_TIMEOUT_SECONDS
@@ -183,7 +188,7 @@ async def get_ranking(
             logger.warning(
                 "Ranking attempt %d/%d timed out after %.3fs",
                 attempt,
-                RANK_RETRY_ATTEMPTS,
+                retry_attempts,
                 RANK_TIMEOUT_SECONDS,
             )
         # A configuration-class fault (see common/ranking/errors.py): it fails
@@ -213,15 +218,15 @@ async def get_ranking(
             logger.warning(
                 "Ranking attempt %d/%d failed",
                 attempt,
-                RANK_RETRY_ATTEMPTS,
+                retry_attempts,
                 exc_info=True,
             )
-        if attempt < RANK_RETRY_ATTEMPTS:
+        if attempt < retry_attempts:
             await asyncio.sleep(RANK_RETRY_DELAY_S * attempt)
 
     await _stats.record_failure()
     logger.error(
         "Ranking failed after %d attempt(s); keeping first-stage order",
-        RANK_RETRY_ATTEMPTS,
+        retry_attempts,
     )
     return None

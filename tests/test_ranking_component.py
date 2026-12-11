@@ -120,3 +120,45 @@ async def test_local_provider_missing_dependency_is_permanent(monkeypatch, caplo
         out = await get_ranking("q", [_cand("a", "x", 0.5)])
     assert out is None
     assert any("not retrying" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_retry_budget_below_one_still_attempts_once(monkeypatch):
+    """RANK_RETRY_ATTEMPTS=0 must not skip the provider call.
+
+    ``range(1, 0 + 1)`` is empty, so a budget of 0 used to make no attempt at
+    all: the provider was never called, a failure was recorded and
+    "failed after 0 attempt(s)" was logged at ERROR on every search.
+    """
+
+    class CountingRanker:
+        provider_name = "counting"
+        model = "counting"
+        calls = 0
+
+        async def rank(self, query, candidates):
+            CountingRanker.calls += 1
+            return [0.5 for _ in candidates]
+
+    monkeypatch.setattr(
+        "common.ranking._service.get_rank_provider", lambda name, tc=None: CountingRanker()
+    )
+    monkeypatch.setattr("common.ranking._service.RANK_RETRY_ATTEMPTS", 0)
+
+    scores = await get_ranking("q", [_cand("a", "x", 0.5)])
+
+    assert CountingRanker.calls == 1
+    assert scores == [0.5]
+
+
+def test_retry_budget_constant_is_clamped_to_one(monkeypatch):
+    import importlib
+
+    import common.ranking.constants as constants
+
+    monkeypatch.setenv("RANK_RETRY_ATTEMPTS", "0")
+    try:
+        assert importlib.reload(constants).RANK_RETRY_ATTEMPTS == 1
+    finally:
+        monkeypatch.undo()
+        importlib.reload(constants)
