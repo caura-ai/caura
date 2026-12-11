@@ -17,19 +17,30 @@ name: publish-docker
 #
 # REVIEW GATE. A release or a dispatch can name any tag, and a tag can point
 # at any commit, so the job first proves the tagged commit is on main, which
-# only reviewed changes reach. The push itself runs in the ``ghcr``
-# environment, which must carry required reviewers and admit only the main
-# branch and ``backend-v*`` tags (a dispatch runs from main; a release runs
-# from its tag). Those rules are repository settings, not this file: they are
-# what applies even to a run whose workflow file was edited on its ref.
+# only reviewed changes reach. Who may start a push is set by repository
+# settings, not this file: they apply even to a run whose workflow file was
+# edited on its ref.
+#
+# - A release pushes from the ``ghcr-release`` environment. It has no
+#   reviewers, because merging the release PR is the review. It must admit
+#   only ``backend-v*`` tags, and a tag ruleset must let only the release
+#   automation and repository admins create, move or delete those tags.
+# - A manual run pushes from the ``ghcr`` environment, which must keep its
+#   required reviewers and admit only the main branch and ``backend-v*`` tags.
+#   A release on a tag cut before this split runs that tag's own copy of this
+#   file, which names ``ghcr``, so re-publishing an old release still waits
+#   for a reviewer.
+#
+# A workflow that names an environment that does not exist creates it with no
+# rules at all. Set up ``ghcr-release`` before this file reaches a release tag.
 #
 # PUSH CREDENTIAL. The push authenticates with GHCR_PUSH_USERNAME /
-# GHCR_PUSH_TOKEN, secrets of the ``ghcr`` environment: a classic token with
-# only ``write:packages``. The run token gets no ``packages`` grant here or in
-# any other workflow, so a workflow on a branch cannot push an image by asking
-# for that scope. That holds only while the image packages give this
-# repository's Actions no write role of their own, which is a package setting,
-# not this file.
+# GHCR_PUSH_TOKEN, secrets of both the ``ghcr`` and ``ghcr-release``
+# environments: a classic token with only ``write:packages``. The run token
+# gets no ``packages`` grant here or in any other workflow, so a workflow on a
+# branch cannot push an image by asking for that scope. That holds only while
+# the image packages give this repository's Actions no write role of their
+# own, which is a package setting, not this file.
 
 on:
   release:
@@ -58,7 +69,10 @@ jobs:
     # backend release (observed alongside the 2026-07-19 tag audit).
     if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'backend-')
     runs-on: ubuntu-latest
-    environment: ghcr
+    # A release pushes without a further approval, a manual run waits for one.
+    # See REVIEW GATE above.
+    environment:
+      name: ${{ github.event_name == 'release' && 'ghcr-release' || 'ghcr' }}
     permissions:
       contents: read
     strategy:
