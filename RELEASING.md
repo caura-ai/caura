@@ -31,8 +31,14 @@ bump unless the plugin source itself changes.
 4. Merging the Release PR tags each updated package (e.g. `plugin-v2.5.1`)
    and triggers the corresponding release workflows.
 5. Every publish workflow first checks that the tag points at a commit on
-   `main`, and builds nothing otherwise. The backend images then wait for
-   approval on the `ghcr` environment before they are pushed.
+   `main`, and builds nothing otherwise. The backend images are then pushed
+   from the `ghcr-release` environment with no further approval: merging the
+   Release PR is the review, and a tag ruleset lets only release-please's App
+   (`caura-release`) and repository admins create, move or delete
+   `backend-v*` tags. A manual
+   re-publish (`workflow_dispatch`) runs in the `ghcr` environment and waits
+   for a reviewer, and so does a release on a tag cut before this split,
+   because a release runs the workflow file on its own tag.
 
 ## Version files release-please rewrites
 
@@ -180,4 +186,5 @@ through a pull request. Then tag the merged commit with the component-
 namespaced format (`backend-vX.Y.Z`, `plugin-vX.Y.Z` or
 `collaboration-clients-vX.Y.Z`) and publish the release so the
 corresponding publish workflow runs. A tag on a commit that is not on
-`main` is refused.
+`main` is refused. Only a repository admin can create a `backend-v*` tag by
+hand, because the tag ruleset admits release-please's App and admins alone.

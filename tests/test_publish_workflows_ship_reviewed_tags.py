@@ -12,25 +12,30 @@ pin the shape that ties a publish to review instead:
 * the job holding the publishing credential runs in a GitHub environment and
   runs no repository code beside it where it does not have to, and npm
   authenticates by trusted publishing (OIDC) instead of a stored token;
-* images are pushed with a credential held in the ``ghcr`` environment, and no
-  job asks for the run token's package scope, so the image packages need not
-  give this repository's Actions a write role, which a workflow on any branch
-  could otherwise use by requesting that scope;
+* images are pushed with a credential held in the ``ghcr`` and ``ghcr-release``
+  environments, and no job asks for the run token's package scope, so the image
+  packages need not give this repository's Actions a write role, which a
+  workflow on any branch could otherwise use by requesting that scope;
+* only a release event pushes from ``ghcr-release``, which has no reviewers; a
+  manual run pushes from ``ghcr``, and no other job names ``ghcr-release``;
 * an image's moving tags (``vX.Y``, ``vX``, ``latest``) move only for the
   newest stable release in their line, so approving or re-publishing an older
   release cannot move them back to it.
 
 WHAT A WORKFLOW FILE CANNOT PROVE, so the green is not read as more than it is:
-that each environment carries required reviewers and a deployment rule, and
-that only the release automation may create release tags. Those are repository
-settings, and a run started from a ref whose workflow file was edited would not
-execute the checks pinned here; the environment's rules apply regardless.
+that each environment except ``ghcr-release`` carries required reviewers, that
+each has a deployment rule (``ghcr-release``: ``backend-v*`` tags only), and
+that only the release automation and admins may create release tags. Those
+are repository settings, and a run started from a ref whose workflow file was
+edited would not execute the checks pinned here; the environment's rules apply
+regardless.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -49,9 +54,12 @@ ON_MAIN = "The tag must point at a commit on main"
 GHCR_PUSH_TOKEN = "${{ secrets.GHCR_PUSH_TOKEN }}"
 DOCKER = WORKFLOWS / "publish-docker.yml"
 MOVING = "Find which moving tags this release may move"
+# A release pushes from the unreviewed environment, a manual run from the
+# reviewed one. The behaviour test below reads which is which from this text.
+DOCKER_ENVIRONMENT = "${{ github.event_name == 'release' && 'ghcr-release' || 'ghcr' }}"
 
 ENVIRONMENT = {
-    "publish-docker.yml": "ghcr",
+    "publish-docker.yml": DOCKER_ENVIRONMENT,
     "publish-python-collaboration-clients.yml": "pypi-collaboration",
     **{path.name: "npm" for path in NPM},
     **{
@@ -271,7 +279,54 @@ def test_every_registry_login_uses_the_ghcr_environment_credential() -> None:
             "username": "${{ secrets.GHCR_PUSH_USERNAME }}",
             "password": GHCR_PUSH_TOKEN,
         }, f"{workflow}:{name}"
-        assert _environment(job) == "ghcr", f"{workflow}:{name}"
+        assert _environment(job) == DOCKER_ENVIRONMENT, f"{workflow}:{name}"
+
+
+def _environment_on(expression: str, event: str) -> str:
+    """What GitHub resolves ``<event test> && 'a' || 'b'`` to for ``event``.
+
+    Only this one shape is read; anything else fails, so a rewrite of the
+    expression has to come back here rather than slip past the test."""
+    match = re.fullmatch(
+        r"\$\{\{ github\.event_name == '([a-z_]+)' && '([a-z-]+)' \|\| '([a-z-]+)' \}\}",
+        expression,
+    )
+    assert match, f"unexpected environment expression: {expression}"
+    when, then, otherwise = match.groups()
+    # ``x && 'a' || 'b'`` is 'a' when x holds, since a non-empty string is
+    # truthy, and 'b' otherwise.
+    return then if event == when else otherwise
+
+
+@pytest.mark.parametrize(
+    ("event", "environment"),
+    [("release", "ghcr-release"), ("workflow_dispatch", "ghcr")],
+)
+def test_only_a_release_pushes_without_a_reviewer(event: str, environment: str) -> None:
+    """A release pushes from ``ghcr-release``, whose only gate is the tag
+    ruleset: only the release automation and admins may cut ``backend-v*``
+    tags. A manual run can name any existing tag, old ones included, so it
+    stays in the reviewed ``ghcr``."""
+    job = _load(DOCKER)["jobs"]["build-and-push"]
+    assert _environment_on(_environment(job), event) == environment
+
+
+def test_no_other_job_can_push_from_the_unreviewed_environment() -> None:
+    """``ghcr-release`` holds the push token with no reviewer in front of it,
+    so the image publish job is the only one that may name it."""
+    named = [
+        f"{path.name}:{name}"
+        for path in sorted(WORKFLOWS.glob("*.yml"))
+        for name, job in _load(path)["jobs"].items()
+        if "ghcr-release" in json.dumps(job.get("environment"))
+    ]
+    assert named == ["publish-docker.yml:build-and-push"]
+    texts = [
+        path.name
+        for path in sorted(WORKFLOWS.glob("*.y*ml"))
+        if "ghcr-release" in path.read_text()
+    ]
+    assert texts == ["publish-docker.yml"]
 
 
 @pytest.mark.parametrize("path", [*NPM, *PYPI], ids=_ids)
