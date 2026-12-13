@@ -123,12 +123,13 @@ async def test_local_provider_missing_dependency_is_permanent(monkeypatch, caplo
 
 
 @pytest.mark.asyncio
-async def test_retry_budget_below_one_still_attempts_once(monkeypatch):
-    """RANK_RETRY_ATTEMPTS=0 must not skip the provider call.
+async def test_retry_budget_below_one_disables_reranking(monkeypatch, caplog):
+    """RANK_RETRY_ATTEMPTS=0 turns reranking off instead of overriding it.
 
-    ``range(1, 0 + 1)`` is empty, so a budget of 0 used to make no attempt at
-    all: the provider was never called, a failure was recorded and
-    "failed after 0 attempt(s)" was logged at ERROR on every search.
+    A budget of 0 makes the loop empty, so the provider was never called and
+    "failed after 0 attempt(s)" was logged at ERROR on every search. A
+    non-positive budget is now a configuration choice: no attempt, no error,
+    first-stage order kept.
     """
 
     class CountingRanker:
@@ -141,24 +142,50 @@ async def test_retry_budget_below_one_still_attempts_once(monkeypatch):
             return [0.5 for _ in candidates]
 
     monkeypatch.setattr(
-        "common.ranking._service.get_rank_provider", lambda name, tc=None: CountingRanker()
+        "common.ranking._service.get_rank_provider",
+        lambda name, tc=None: CountingRanker(),
     )
     monkeypatch.setattr("common.ranking._service.RANK_RETRY_ATTEMPTS", 0)
 
-    scores = await get_ranking("q", [_cand("a", "x", 0.5)])
+    with caplog.at_level("DEBUG"):
+        scores = await get_ranking("q", [_cand("a", "x", 0.5)])
 
-    assert CountingRanker.calls == 1
-    assert scores == [0.5]
+    assert CountingRanker.calls == 0
+    assert scores is None
+    assert not [rec for rec in caplog.records if rec.levelname in ("ERROR", "WARNING")]
 
 
-def test_retry_budget_constant_is_clamped_to_one(monkeypatch):
+@pytest.mark.asyncio
+async def test_negative_retry_budget_disables_reranking(monkeypatch):
+    """A negative budget is treated the same way: off, not clamped to one."""
+
+    class CountingRanker:
+        provider_name = "counting"
+        model = "counting"
+        calls = 0
+
+        async def rank(self, query, candidates):
+            CountingRanker.calls += 1
+            return [0.5 for _ in candidates]
+
+    monkeypatch.setattr(
+        "common.ranking._service.get_rank_provider",
+        lambda name, tc=None: CountingRanker(),
+    )
+    monkeypatch.setattr("common.ranking._service.RANK_RETRY_ATTEMPTS", -3)
+
+    assert await get_ranking("q", [_cand("a", "x", 0.5)]) is None
+    assert CountingRanker.calls == 0
+
+
+def test_retry_budget_constant_keeps_an_explicit_zero(monkeypatch):
     import importlib
 
     import common.ranking.constants as constants
 
     monkeypatch.setenv("RANK_RETRY_ATTEMPTS", "0")
     try:
-        assert importlib.reload(constants).RANK_RETRY_ATTEMPTS == 1
+        assert importlib.reload(constants).RANK_RETRY_ATTEMPTS == 0
     finally:
         monkeypatch.undo()
         importlib.reload(constants)

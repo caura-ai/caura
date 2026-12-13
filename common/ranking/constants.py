@@ -58,8 +58,10 @@ RANK_API_KEY: str = os.environ.get("RANK_API_KEY", "")
 RANK_TIMEOUT_SECONDS: float = float(os.environ.get("RANK_TIMEOUT_SECONDS", "0.5"))
 
 # Retry budget. Default 1 (no retry) — a reranker miss degrades, it does
-# not warrant spending more of the turn's latency budget.
-RANK_RETRY_ATTEMPTS: int = max(1, int(os.environ.get("RANK_RETRY_ATTEMPTS", "1")))
+# not warrant spending more of the turn's latency budget. 0 or a negative
+# value disables reranking: no provider call is made and the search keeps
+# its first-stage order, quietly.
+RANK_RETRY_ATTEMPTS: int = int(os.environ.get("RANK_RETRY_ATTEMPTS", "1"))
 RANK_RETRY_DELAY_S: float = float(os.environ.get("RANK_RETRY_DELAY_S", "0.5"))
 
 # Max candidates re-scored in one call. Bounds cross-encoder compute (the

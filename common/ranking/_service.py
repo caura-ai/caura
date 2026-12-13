@@ -157,15 +157,21 @@ async def get_ranking(
     """
     if not candidates:
         return None
+    if RANK_RETRY_ATTEMPTS < 1:
+        # A non-positive budget means the operator turned reranking off. That
+        # is a configuration choice, not a fault: no provider is resolved, no
+        # attempt is made and nothing is logged at ERROR, so the search keeps
+        # its first-stage order without a stream of failure records.
+        logger.debug(
+            "Reranking disabled (RANK_RETRY_ATTEMPTS=%d); keeping first-stage order",
+            RANK_RETRY_ATTEMPTS,
+        )
+        return None
     provider = _resolve_provider_or_degrade()
     if provider is None:
         return None
 
-    # A retry budget below 1 (RANK_RETRY_ATTEMPTS=0 reads naturally as "no
-    # retry", i.e. one attempt) would skip the loop entirely: no provider call,
-    # a recorded failure and "failed after 0 attempt(s)" at ERROR on every
-    # search. At least one attempt always runs.
-    retry_attempts = max(1, RANK_RETRY_ATTEMPTS)
+    retry_attempts = RANK_RETRY_ATTEMPTS
     for attempt in range(1, retry_attempts + 1):
         try:
             scores = await asyncio.wait_for(
