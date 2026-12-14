@@ -17,9 +17,13 @@ under its "Decision needed" heading (the security fixers' pull requests carry
 one). Green means at least one check run, every latest check run completed as
 success, neutral or skipped, and no commit status other than success. If the
 head commit is already approved and nobody's latest review asks for changes,
-the comment asks to merge it instead: a bot may approve before a person looks.
-The comment carries a marker, so a pull request is tagged once; a later push
-does not tag again, and an approval that comes after the tag does not change it.
+the comment asks to merge it instead. When none of the approvals at the head
+commit is a person's (an author of type "User"), it says that only a bot has
+approved it and no person has reviewed it, and asks to look it over before
+merging. An account of type "User" that automation drives cannot be told
+apart from a person, so its approval counts as a person's. The comment carries
+a marker, so a pull request is tagged once; a later push does not tag again,
+and an approval that comes after the tag does not change it.
 
 It only reads and comments. It never approves, marks a draft ready or merges.
 
@@ -41,6 +45,7 @@ COMMENTER = "github-actions[bot]"
 MARKER = "<!-- bot-pr-ready -->"
 GREEN = frozenset({"success", "neutral", "skipped"})
 VERDICTS = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
+PERSON, BOT = "person", "bot"  # who approved the head commit
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPO = re.compile(r"caura-ai/[A-Za-z0-9._-]+")
 FINDING = re.compile(r"(?m)^### ([A-Z0-9]+-[0-9]+)\s*$")
@@ -72,11 +77,15 @@ def is_green(check_runs: list[dict], status: dict) -> bool:
     return all(s.get("state") == "success" for s in status.get("statuses") or [])
 
 
-def is_approved(reviews: list[dict], sha: str) -> bool:
-    """Approved at this head commit, and nobody's standing verdict asks for changes.
+def who_approved(reviews: list[dict], sha: str) -> str:
+    """PERSON or BOT if approved at this head commit, "" if not approved.
 
-    Each reviewer's latest approval, change request or dismissal is their verdict;
-    a comment does not replace it. An approval of an earlier commit does not count.
+    Approved means an approval at this head commit and nobody's standing verdict
+    asking for changes. Each reviewer's latest approval, change request or
+    dismissal is their verdict; a comment does not replace it. An approval of an
+    earlier commit does not count. It is PERSON when an approval at the head
+    commit has an author of type "User", and BOT when none has: an author of any
+    other type ("Bot" for an App), or none at all, is not a person.
     """
     verdicts: dict[str, str] = {}
     for review in reviews:
@@ -84,9 +93,15 @@ def is_approved(reviews: list[dict], sha: str) -> bool:
         if login and state in VERDICTS:
             verdicts[login] = state
     if "CHANGES_REQUESTED" in verdicts.values():
-        return False
-    approvals = (r for r in reviews if r.get("state") == "APPROVED")
-    return any(r.get("commit_id") == sha for r in approvals)
+        return ""
+    authors = [
+        (r.get("user") or {}).get("type")
+        for r in reviews
+        if r.get("state") == "APPROVED" and r.get("commit_id") == sha
+    ]
+    if "User" in authors:
+        return PERSON
+    return BOT if authors else ""
 
 
 def decision_ids(body: str) -> list[str]:
@@ -105,10 +120,11 @@ def already_tagged(comments: list[dict]) -> bool:
     )
 
 
-def comment_for(pr: dict, reviewer: str, *, approved: bool = False) -> str:
+def comment_for(pr: dict, reviewer: str, *, approved_by: str = "") -> str:
     """The tag. Only ids and the reviewer's login: no text from the pull request.
 
-    A draft cannot be merged, so its tag reads the same approved or not.
+    approved_by is who approved the head commit (see who_approved()). A draft
+    cannot be merged, so its tag reads the same approved or not.
     """
     ids = decision_ids(str(pr.get("body") or ""))
     asks = ", ".join(ids)
@@ -117,11 +133,15 @@ def comment_for(pr: dict, reviewer: str, *, approved: bool = False) -> str:
         ask = f"Please decide {asks} (see Decision needed)."
     elif pr.get("draft"):
         ask = "Please review this draft."
-    elif approved:
+    elif approved_by == PERSON:
         state = "CI is green and it is approved."
         ask = "Please merge it."
         if ids:
             ask = f"Please decide {asks} (see Decision needed), then merge it."
+    elif approved_by == BOT:
+        state = "CI is green and only a bot has approved it: no person has reviewed it."
+        decide = f" and decide {asks} (see Decision needed)" if ids else ""
+        ask = f"Please look it over{decide}, then merge it."
     elif ids:
         ask = f"Please review and approve, and decide {asks} (see Decision needed)."
     else:
@@ -199,8 +219,8 @@ def run(gh: GitHub, reviewer: str, *, dry_run: bool) -> int:
             if already_tagged(gh.pages(f"/issues/{number}/comments")):
                 print(f"#{number}: already tagged")
                 continue
-            approved = is_approved(gh.pages(f"/pulls/{number}/reviews"), sha)
-            body = comment_for(pr, reviewer, approved=approved)
+            by = who_approved(gh.pages(f"/pulls/{number}/reviews"), sha)
+            body = comment_for(pr, reviewer, approved_by=by)
             if dry_run:
                 print(f"#{number}: would comment: {body.splitlines()[0]}")
                 continue

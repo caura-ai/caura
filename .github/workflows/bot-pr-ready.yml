@@ -12,9 +12,9 @@
 # among them.
 #
 # Dependabot approve (dependabot-approve.yml) is separate too. Once
-# DEPENDABOT_APPROVE_MODE is `on`, it approves green Dependabot pull requests,
-# and this comment's "Please review and approve" will need new wording for
-# them.
+# DEPENDABOT_APPROVE_MODE is `on`, it approves green Dependabot pull requests
+# as the caura-release App. That approval is a bot's, so this comment then
+# says no person has reviewed them and asks to look them over before merging.
 #
 # The workflow, the script and its tests are a copy of caura-ops's, which is a
 # copy of caura-enterprise's. The script is the same below its docstring in
