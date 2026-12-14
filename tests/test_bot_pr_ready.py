@@ -139,8 +139,8 @@ def test_the_comment_carries_only_ids_from_the_body() -> None:
 HEAD = f"{7:040x}"
 
 
-def review(login: str, state: str, sha: str = HEAD) -> dict:
-    return {"user": {"login": login}, "state": state, "commit_id": sha}
+def review(login: str, state: str, sha: str = HEAD, kind: str = "User") -> dict:
+    return {"user": {"login": login, "type": kind}, "state": state, "commit_id": sha}
 
 
 @pytest.mark.parametrize(
@@ -181,26 +181,27 @@ def review(login: str, state: str, sha: str = HEAD) -> dict:
 def test_approved_means_approved_at_the_head_and_nobody_objects(
     reviews: list[dict], approved: bool
 ) -> None:
-    assert sfr.is_approved(reviews, HEAD) is approved
+    assert bool(sfr.who_approved(reviews, HEAD)) is approved
 
 
 def test_an_approved_pull_request_is_asked_to_be_merged() -> None:
-    plain = sfr.comment_for(bot_pr(), "erni-a", approved=True)
+    plain = sfr.comment_for(bot_pr(), "erni-a", approved_by=sfr.PERSON)
     assert (
         plain.splitlines()[0]
         == "@erni-a CI is green and it is approved. Please merge it."
     )
-    both = sfr.comment_for(bot_pr(body=DECISION_BODY), "erni-a", approved=True)
+    both = sfr.comment_for(bot_pr(body=DECISION_BODY), "erni-a", approved_by=sfr.PERSON)
     assert both.splitlines()[0] == (
         "@erni-a CI is green and it is approved. "
         "Please decide ENT2-394 (see Decision needed), then merge it."
     )
-    # A draft cannot be merged: approved or not, it reads the same.
+    # A draft cannot be merged: approved or not, by anyone, it reads the same.
     for body in (DECISION_BODY, bot_pr()["body"]):
         draft = bot_pr(draft=True, body=body)
-        assert sfr.comment_for(draft, "erni-a", approved=True) == sfr.comment_for(
-            draft, "erni-a"
-        )
+        for by in (sfr.PERSON, sfr.BOT):
+            assert sfr.comment_for(draft, "erni-a", approved_by=by) == sfr.comment_for(
+                draft, "erni-a"
+            )
     assert sfr.MARKER in plain and sfr.MARKER in both
 
 
@@ -274,6 +275,81 @@ def test_a_run_asks_to_merge_only_what_is_approved_at_its_head() -> None:
         2: "@erni-a CI is green. Please review and approve.",
         3: "@erni-a CI is green. Please review this draft.",
     }
+
+
+BOT_APPROVAL = review("caura-release[bot]", "APPROVED", kind="Bot")
+BY_A_BOT = "CI is green and only a bot has approved it: no person has reviewed it."
+
+
+@pytest.mark.parametrize(
+    ("over", "reviews", "first"),
+    [
+        pytest.param(
+            {},
+            [BOT_APPROVAL],
+            f"{BY_A_BOT} Please look it over, then merge it.",
+            id="only-a-bot-at-head",
+        ),
+        pytest.param(
+            {},
+            [review("eldad", "APPROVED")],
+            "CI is green and it is approved. Please merge it.",
+            id="a-person-at-head",
+        ),
+        pytest.param(
+            {},
+            [review("eldad", "APPROVED"), BOT_APPROVAL],
+            "CI is green and it is approved. Please merge it.",
+            id="a-person-and-a-bot-at-head",
+        ),
+        pytest.param(
+            {},
+            [review("eldad", "APPROVED", sha="0" * 40), BOT_APPROVAL],
+            f"{BY_A_BOT} Please look it over, then merge it.",
+            id="a-person-earlier-and-a-bot-at-head",
+        ),
+        # When unsure who approved, it was not a person.
+        pytest.param(
+            {},
+            [{"user": None, "state": "APPROVED", "commit_id": HEAD}],
+            f"{BY_A_BOT} Please look it over, then merge it.",
+            id="no-author",
+        ),
+        pytest.param(
+            {},
+            [{"user": {"login": "x"}, "state": "APPROVED", "commit_id": HEAD}],
+            f"{BY_A_BOT} Please look it over, then merge it.",
+            id="an-author-with-no-type",
+        ),
+        pytest.param(
+            {"body": DECISION_BODY},
+            [BOT_APPROVAL],
+            f"{BY_A_BOT} Please look it over and decide ENT2-394 "
+            "(see Decision needed), then merge it.",
+            id="only-a-bot-with-a-decision",
+        ),
+        pytest.param(
+            {"draft": True},
+            [BOT_APPROVAL],
+            "CI is green. Please review this draft.",
+            id="a-draft-only-a-bot-approved",
+        ),
+        pytest.param(
+            {},
+            [BOT_APPROVAL, review("eldad", "CHANGES_REQUESTED")],
+            "CI is green. Please review and approve.",
+            id="a-bot-approved-and-a-person-asks-for-changes",
+        ),
+    ],
+)
+def test_a_run_says_when_only_a_bot_approved_the_head(
+    over: dict, reviews: list[dict], first: str
+) -> None:
+    gh = FakeGitHub([bot_pr(7, **over)], {7}, reviews={7: reviews})
+    assert sfr.run(gh, "erni-a", dry_run=False) == 0
+    [(_, body)] = gh.posted
+    assert body.splitlines()[0] == f"@erni-a {first}"
+    assert body.endswith(sfr.MARKER)
 
 
 def test_a_person_quoting_the_marker_does_not_stop_the_tag() -> None:
