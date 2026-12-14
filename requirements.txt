@@ -1,4 +1,4 @@
-fastapi>=0.165.0,<1
+fastapi>=0.165.2,<1
 # Floor is 0.37, not 0.34: common/serve.py passes
 # ``timeout_worker_healthcheck`` to uvicorn.run(), and that parameter landed
 # in uvicorn 0.37.0 (verified absent in 0.36.0's Config.__init__). Below the
@@ -8,7 +8,7 @@ fastapi>=0.165.0,<1
 # local-dev install path (AGENT-INSTALL.md) and it should not lie either.
 uvicorn[standard]>=0.55.0,<1
 # Capped as core-api and core-storage-api cap it (L-166).
-sqlalchemy[asyncio]>=2.1.9,<2.2
+sqlalchemy[asyncio]>=2.1.10,<2.2
 asyncpg>=0.32.0,<1
 pgvector>=0.5.1,<1
 alembic>=1.20.1,<2
@@ -35,16 +35,16 @@ requests>=2.34.2,<3
 # google.auth is what common.identity_token and
 # common.cloud_run_identity fetch the ID token with; listed for the same reason
 # as requests above. Range as core-api, core-worker and core-storage-api declare it.
-google-auth>=2.63.2,<3
-openai>=3.63.0,<4
+google-auth>=2.63.3,<3
+openai>=3.65.0,<4
 python-dateutil>=4.0.0,<5
 httpx>=0.29.0,<1
-httpx2>=2.17.1,<3
+httpx2>=2.18.0,<3
 mcp>=2.3.0,<3
 
 # Auth: password hashing, TOTP, encryption
 argon2-cffi>=25.1.0
-cryptography>=51.0.0
+cryptography>=51.0.1
 pyotp>=2.12.4
 # Capped as core-operations caps it (L-166).
 cachetools>=8.0.5,<9
@@ -69,7 +69,7 @@ structlog>=26.1.0,<27
 # nothing; to export over OTLP add
 # `opentelemetry-sdk opentelemetry-exporter-otlp-proto-http` (core-api's
 # [otel] extra) and set OTEL_EXPORTER_OTLP_ENDPOINT.
-opentelemetry-api>=1.45.3,<2
+opentelemetry-api>=1.46.1,<2
 
 # NOTE: google-cloud-pubsub is NOT listed here so OSS standalone deploys
 # (EVENT_BUS_BACKEND=inprocess, default) stay lightweight. GCP/SaaS
