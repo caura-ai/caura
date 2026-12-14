@@ -10,6 +10,13 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [3.57.1](https://github.com/caura-ai/caura/compare/backend-v3.57.0...backend-v3.57.1) (2026-12-14)
+
+
+### Dependencies
+
+* Bump the "weekly" group with 5 updates across multiple ecosystems ([#2596](https://github.com/caura-ai/caura/issues/2596)) ([af2720d](https://github.com/caura-ai/caura/commit/af2720d12525949e6f8b93b62edb736c4f74267e))
+
 ## [3.57.0](https://github.com/caura-ai/caura/compare/backend-v3.56.13...backend-v3.57.0) (2026-12-10)
 
 
