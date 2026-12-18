@@ -57,9 +57,21 @@ RANK_API_KEY: str = os.environ.get("RANK_API_KEY", "")
 # staying far under the turn's multi-second LLM cost. Tune per deployment.
 RANK_TIMEOUT_SECONDS: float = float(os.environ.get("RANK_TIMEOUT_SECONDS", "0.5"))
 
+def retry_attempts(raw: str | None) -> int:
+    """A count of attempts, so it is never below 1.
+
+    ``0`` used to leave the retry loop in ``_service.get_ranking`` empty: the
+    provider was never called, a failure was recorded, and every search logged
+    "Ranking failed after 0 attempt(s)" at ERROR, which reads like a broken
+    reranker rather than a config value (#2263).
+    """
+    return max(1, int(raw if raw is not None else "1"))
+
+
 # Retry budget. Default 1 (no retry) — a reranker miss degrades, it does
-# not warrant spending more of the turn's latency budget.
-RANK_RETRY_ATTEMPTS: int = int(os.environ.get("RANK_RETRY_ATTEMPTS", "1"))
+# not warrant spending more of the turn's latency budget. Values below 1 are
+# clamped to 1: one attempt always runs.
+RANK_RETRY_ATTEMPTS: int = retry_attempts(os.environ.get("RANK_RETRY_ATTEMPTS"))
 RANK_RETRY_DELAY_S: float = float(os.environ.get("RANK_RETRY_DELAY_S", "0.5"))
 
 # Max candidates re-scored in one call. Bounds cross-encoder compute (the
