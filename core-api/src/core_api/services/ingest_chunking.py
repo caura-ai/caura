@@ -516,12 +516,15 @@ def chunk_blocks(
     def _current_breadcrumb() -> str:
         return " > ".join(text for _, text in breadcrumb_stack)
 
-    def _flush() -> None:
+    def _flush(*, drop_bare_headings: bool = False) -> None:
         nonlocal current_text_parts, current_tokens, current_types
         if not current_text_parts:
             return
         joined = "\n\n".join(current_text_parts).strip()
-        if joined:
+        # Headings with no body yet belong to the block being flushed for; its
+        # section's breadcrumb already names them, so alone they are no section.
+        bare = drop_bare_headings and all(t == "heading" for t in current_types)
+        if joined and not bare:
             sections.append(
                 Section(
                     text=joined,
@@ -558,7 +561,7 @@ def chunk_blocks(
         # Oversized atomic blocks (list/table/code) — emit as own section
         # without splitting.
         if block.type in ("list", "table", "code") and block_tokens > hard_tokens:
-            _flush()
+            _flush(drop_bare_headings=True)
             sections.append(
                 Section(
                     text=block.text,
@@ -571,7 +574,7 @@ def chunk_blocks(
 
         # Oversized paragraph — sentence-split into multiple sub-paragraphs.
         if block.type == "paragraph" and block_tokens > hard_tokens:
-            _flush()
+            _flush(drop_bare_headings=True)
             for sub in _split_oversized_paragraph(block.text, hard_tokens):
                 sub_tokens = _count_tokens(sub)
                 sections.append(
@@ -585,8 +588,14 @@ def chunk_blocks(
             continue
 
         # Would adding this block exceed the soft cap? Close current first.
-        if current_tokens + block_tokens > soft_tokens and current_text_parts:
-            _flush()
+        # A heading is not left behind on its own while its body still fits the hard cap.
+        headings_only = all(t == "heading" for t in current_types)
+        if (
+            current_tokens + block_tokens > soft_tokens
+            and current_text_parts
+            and not (headings_only and current_tokens + block_tokens <= hard_tokens)
+        ):
+            _flush(drop_bare_headings=True)
 
         current_text_parts.append(block.text)
         current_tokens += block_tokens

@@ -292,6 +292,28 @@ def test_chunk_blocks_oversized_table_emitted_atomic():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Over the soft cap but under the hard cap: packs with its heading.
+        Block(
+            type="paragraph",
+            text=" ".join(f"Sentence number {i} has some words." for i in range(25)),
+        ),
+        # Over the hard cap: emitted on its own, the heading in its breadcrumb.
+        Block(type="code", text="x = 1\n" * 400),
+    ],
+)
+def test_chunk_blocks_never_emits_a_heading_only_section(body):
+    """A heading followed by a large block must not become a section by itself."""
+    blocks = [Block(type="heading", depth=2, text="Install"), body]
+    sections = chunk_blocks(blocks, soft_tokens=200, hard_tokens=300)
+    assert all(s.text != "## Install" for s in sections)
+    assert all(s.breadcrumb == "Install" for s in sections)
+    assert any(body.text.strip() in s.text for s in sections)
+
+
+@pytest.mark.unit
 def test_chunk_blocks_empty_input_returns_empty():
     assert chunk_blocks([]) == []
 
