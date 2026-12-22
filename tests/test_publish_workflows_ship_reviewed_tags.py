@@ -12,22 +12,30 @@ pin the shape that ties a publish to review instead:
 * the job holding the publishing credential runs in a GitHub environment and
   runs no repository code beside it where it does not have to, and npm
   authenticates by trusted publishing (OIDC) instead of a stored token;
-* images are pushed with a credential held in the ``ghcr`` environment, and no
-  job asks for the run token's package scope, so the image packages need not
-  give this repository's Actions a write role, which a workflow on any branch
-  could otherwise use by requesting that scope.
+* images are pushed with a credential held in the ``ghcr`` and ``ghcr-release``
+  environments, and no job asks for the run token's package scope, so the image
+  packages need not give this repository's Actions a write role, which a
+  workflow on any branch could otherwise use by requesting that scope;
+* only a release event pushes from ``ghcr-release``, which has no reviewers; a
+  manual run pushes from ``ghcr``, and no other job names ``ghcr-release``;
+* an image's moving tags (``vX.Y``, ``vX``, ``latest``) move only for the
+  newest stable release in their line, so approving or re-publishing an older
+  release cannot move them back to it.
 
 WHAT A WORKFLOW FILE CANNOT PROVE, so the green is not read as more than it is:
-that each environment carries required reviewers and a deployment rule, and
-that only the release automation may create release tags. Those are repository
-settings, and a run started from a ref whose workflow file was edited would not
-execute the checks pinned here; the environment's rules apply regardless.
+that each environment except ``ghcr-release`` carries required reviewers, that
+each has a deployment rule (``ghcr-release``: ``backend-v*`` tags only), and
+that only the release automation and admins may create release tags. Those
+are repository settings, and a run started from a ref whose workflow file was
+edited would not execute the checks pinned here; the environment's rules apply
+regardless.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -44,9 +52,14 @@ NPM = [path for path in PUBLISH if path.name.startswith("publish-npm-")]
 PYPI = [path for path in PUBLISH if path.name.startswith("publish-python-")]
 ON_MAIN = "The tag must point at a commit on main"
 GHCR_PUSH_TOKEN = "${{ secrets.GHCR_PUSH_TOKEN }}"
+DOCKER = WORKFLOWS / "publish-docker.yml"
+MOVING = "Find which moving tags this release may move"
+# A release pushes from the unreviewed environment, a manual run from the
+# reviewed one. The behaviour test below reads which is which from this text.
+DOCKER_ENVIRONMENT = "${{ github.event_name == 'release' && 'ghcr-release' || 'ghcr' }}"
 
 ENVIRONMENT = {
-    "publish-docker.yml": "ghcr",
+    "publish-docker.yml": DOCKER_ENVIRONMENT,
     "publish-python-collaboration-clients.yml": "pypi-collaboration",
     **{path.name: "npm" for path in NPM},
     **{
@@ -266,7 +279,54 @@ def test_every_registry_login_uses_the_ghcr_environment_credential() -> None:
             "username": "${{ secrets.GHCR_PUSH_USERNAME }}",
             "password": GHCR_PUSH_TOKEN,
         }, f"{workflow}:{name}"
-        assert _environment(job) == "ghcr", f"{workflow}:{name}"
+        assert _environment(job) == DOCKER_ENVIRONMENT, f"{workflow}:{name}"
+
+
+def _environment_on(expression: str, event: str) -> str:
+    """What GitHub resolves ``<event test> && 'a' || 'b'`` to for ``event``.
+
+    Only this one shape is read; anything else fails, so a rewrite of the
+    expression has to come back here rather than slip past the test."""
+    match = re.fullmatch(
+        r"\$\{\{ github\.event_name == '([a-z_]+)' && '([a-z-]+)' \|\| '([a-z-]+)' \}\}",
+        expression,
+    )
+    assert match, f"unexpected environment expression: {expression}"
+    when, then, otherwise = match.groups()
+    # ``x && 'a' || 'b'`` is 'a' when x holds, since a non-empty string is
+    # truthy, and 'b' otherwise.
+    return then if event == when else otherwise
+
+
+@pytest.mark.parametrize(
+    ("event", "environment"),
+    [("release", "ghcr-release"), ("workflow_dispatch", "ghcr")],
+)
+def test_only_a_release_pushes_without_a_reviewer(event: str, environment: str) -> None:
+    """A release pushes from ``ghcr-release``, whose only gate is the tag
+    ruleset: only the release automation and admins may cut ``backend-v*``
+    tags. A manual run can name any existing tag, old ones included, so it
+    stays in the reviewed ``ghcr``."""
+    job = _load(DOCKER)["jobs"]["build-and-push"]
+    assert _environment_on(_environment(job), event) == environment
+
+
+def test_no_other_job_can_push_from_the_unreviewed_environment() -> None:
+    """``ghcr-release`` holds the push token with no reviewer in front of it,
+    so the image publish job is the only one that may name it."""
+    named = [
+        f"{path.name}:{name}"
+        for path in sorted(WORKFLOWS.glob("*.yml"))
+        for name, job in _load(path)["jobs"].items()
+        if "ghcr-release" in json.dumps(job.get("environment"))
+    ]
+    assert named == ["publish-docker.yml:build-and-push"]
+    texts = [
+        path.name
+        for path in sorted(WORKFLOWS.glob("*.y*ml"))
+        if "ghcr-release" in path.read_text()
+    ]
+    assert texts == ["publish-docker.yml"]
 
 
 @pytest.mark.parametrize("path", [*NPM, *PYPI], ids=_ids)
@@ -361,3 +421,82 @@ def test_npm_publish_fails_early_without_what_trusted_publishing_needs(
         assert (result.returncode == 0) is accepted, (
             path.name + result.stdout + result.stderr
         )
+
+
+def test_every_moving_image_tag_waits_for_the_newest_release() -> None:
+    """``vX.Y.Z`` names one release and is always pushed. ``vX.Y``, ``vX`` and
+    ``latest`` move, so each is enabled only by the step that finds the newest
+    release in its line."""
+    inputs = _step(DOCKER, "Compute image tags")["with"]
+    # metadata-action's default, latest=auto, adds latest to every stable
+    # version tag by itself, whatever the gated entries below say.
+    assert inputs.get("flavor", "").split() == ["latest=false"]
+    entries = [line.strip() for line in inputs["tags"].splitlines() if line.strip()]
+    gates = {
+        "pattern={{major}}.{{minor}},": "enable=${{ steps.moving.outputs.minor }}",
+        "pattern=v{{major}}.{{minor}},": "enable=${{ steps.moving.outputs.minor }}",
+        "pattern={{major}},": "enable=${{ steps.moving.outputs.major }}",
+        "pattern=v{{major}},": "enable=${{ steps.moving.outputs.major }}",
+        "value=latest,": "enable=${{ steps.moving.outputs.latest == 'true' && ",
+    }
+    assert len(entries) == 8, entries
+    for entry in entries:
+        if "{{version}}" in entry:
+            assert "enable=" not in entry, entry
+            continue
+        needed = [gate for key, gate in gates.items() if key in entry]
+        assert len(needed) == 1, entry
+        assert needed[0] in entry, entry
+
+
+@pytest.mark.parametrize(
+    ("tag", "latest", "major", "minor"),
+    [
+        ("v3.56.13", "true", "true", "true"),
+        ("v3.56.12", "false", "false", "false"),
+        ("v3.55.8", "false", "false", "true"),
+        # 9 < 56: a text sort would make this the newest release of all.
+        ("v3.9.0", "false", "false", "true"),
+        ("v2.48.3", "false", "true", "true"),
+        ("v3.57.0-rc.1", "false", "false", "false"),
+    ],
+)
+def test_only_the_newest_release_moves_a_moving_tag(
+    tmp_path: Path, tag: str, latest: str, major: str, minor: str
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "release")
+    for name in (
+        "backend-v2.48.2",
+        "backend-v2.48.3",
+        "backend-v3.9.0",
+        "backend-v3.55.7",
+        "backend-v3.55.8",
+        "backend-v3.56.12",
+        "backend-v3.56.13",
+        # Newer, but a pre-release, another component or another scheme:
+        # none of them takes a moving tag from v3.56.13.
+        "backend-v3.57.0-rc.1",
+        "plugin-v9.9.9",
+        "v4.0.0",
+    ):
+        _git(repo, "tag", name)
+    output = tmp_path / "github_output"
+    output.touch()
+
+    result = _run(
+        _step(DOCKER, MOVING)["run"],
+        {
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "TAG": tag,
+            "GITHUB_OUTPUT": str(output),
+        },
+        repo,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    moves = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert moves == {"latest": latest, "major": major, "minor": minor}

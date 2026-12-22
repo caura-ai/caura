@@ -34,8 +34,11 @@ from core_storage_api.routers._validation import (
 )
 from core_storage_api.schemas import MEMORY_FIELDS, MEMORY_LIST_FIELDS, orm_to_dict
 from core_storage_api.services.postgres_service import (
+    FIELD_PAGE_EMBEDDINGS,
+    FIELD_SIGNATURE_MAX_WINDOW,
     MISSING_PROVENANCE_PREDICATE_SQL,
     BulkValidationError,
+    ConflictReviewConflictError,
     PostgresService,
 )
 
@@ -443,6 +446,7 @@ async def load_by_ids(request: Request) -> list[dict]:
                 strict_fleet_scoping=body.get("strict_fleet_scoping", False),
                 verified_only=bool(body.get("verified_only", False)),
                 baton_id=body.get("baton_id") or None,
+                query=body.get("query") or None,
             )
         # No vectors (L-188): ClassifyQuery builds result rows from these, and
         # a result carries no vector.
@@ -517,16 +521,26 @@ async def agent_scope_probe(request: Request) -> dict:
 @router.post("/entity-overlap-candidates")
 async def find_entity_overlap_candidates(request: Request) -> list[dict]:
     body: dict = await request.json()
-    memories = await _svc.memory_find_entity_overlap_candidates(
-        memory_id=UUID(body["memory_id"]),
-        tenant_id=body["tenant_id"],
-        fleet_id=body.get("fleet_id"),
-        visibility=body.get("visibility", "scope_team"),
-        limit=body.get("limit", 8),
-        include_supersedes=bool(body.get("include_supersedes", False)),
-        # A54 — owner identity, applied only for the scope_agent tier.
-        agent_id=body.get("agent_id"),
-    )
+    try:
+        memories = await _svc.memory_find_entity_overlap_candidates(
+            memory_id=UUID(body["memory_id"]),
+            tenant_id=body["tenant_id"],
+            fleet_id=body.get("fleet_id"),
+            visibility=body.get("visibility", "scope_team"),
+            limit=body.get("limit", 8),
+            include_supersedes=bool(body.get("include_supersedes", False)),
+            # A54 — owner identity, applied only for the scope_agent tier.
+            agent_id=body.get("agent_id"),
+        )
+    except DBAPIError as exc:
+        # 57014 is query_canceled: the query's statement_timeout fired (see
+        # Settings.entity_overlap_statement_timeout_ms). 504, as scored search
+        # answers, so the caller reads a timeout rather than a crash.
+        if getattr(exc.orig, "sqlstate", None) == "57014":
+            raise HTTPException(
+                status_code=504, detail="entity overlap candidates exceeded their statement timeout"
+            ) from exc
+        raise
     # No vectors (L-189): contradiction detection never reads a candidate's.
     return [orm_to_dict(m, MEMORY_LIST_FIELDS) for m in memories]
 
@@ -911,16 +925,27 @@ async def check_near_duplicates(request: Request) -> dict:
     lists separable here.
     """
     body: dict = await request.json()
-    rows = await _svc.memory_find_near_duplicate_pairs(
-        tenant_id=body["tenant_id"],
-        fleet_id=body.get("fleet_id"),
-        batch_size=_bounded_int(body, "batch_size", 100, 5000),
-        # This service-authenticated sweep must page the whole tenant, even
-        # past the public list offset cap. Batch size and fan-out stay bounded.
-        offset=_int_at_least(body, "offset", 0, 0),
-        threshold=body.get("threshold", 0.95),
-        neighbor_limit=_bounded_int(body, "neighbor_limit", 5, 100),
-    )
+    try:
+        rows = await _svc.memory_find_near_duplicate_pairs(
+            tenant_id=body["tenant_id"],
+            fleet_id=body.get("fleet_id"),
+            batch_size=_bounded_int(body, "batch_size", 100, 5000),
+            # This service-authenticated sweep must page the whole tenant, even
+            # past the public list offset cap. Batch size and fan-out stay bounded.
+            offset=_int_at_least(body, "offset", 0, 0),
+            threshold=body.get("threshold", 0.95),
+            neighbor_limit=_bounded_int(body, "neighbor_limit", 5, 100),
+        )
+    except DBAPIError as exc:
+        # 57014 is query_canceled: the batch's statement_timeout fired (see
+        # Settings.near_duplicates_statement_timeout_ms). 504, as scored search
+        # answers, so the crystallizer reads it as a batch too large to finish
+        # and retries the window smaller.
+        if getattr(exc.orig, "sqlstate", None) == "57014":
+            raise HTTPException(
+                status_code=504, detail="near-duplicate batch exceeded its statement timeout"
+            ) from exc
+        raise
 
     candidate_ids: list[str] = []
     seen: set[str] = set()
@@ -1630,7 +1655,7 @@ async def get_memory_conflict(conflict_id: str, tenant_id: str) -> dict:
 
 @router.patch("/memory-conflicts/{conflict_id}/resolve")
 async def resolve_memory_conflict(conflict_id: str, request: Request) -> dict:
-    """D11 — record a reviewer's decision.
+    """Apply supported resolved effects atomically with the review record.
 
     409 when the row is no longer pending. Two reviewers working the same queue
     is the ordinary case, and the CAS in the service is what stops the second
@@ -1647,6 +1672,8 @@ async def resolve_memory_conflict(conflict_id: str, request: Request) -> dict:
             resolution_note=body.get("resolution_note"),
             resolved_by=body.get("resolved_by"),
         )
+    except ConflictReviewConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if not moved:
@@ -1660,6 +1687,8 @@ async def resolve_memory_conflict(conflict_id: str, request: Request) -> dict:
             detail=f"Conflict already reviewed (review_status={existing.review_status})",
         )
     row = await _svc.memory_conflict_get(UUID(str(conflict_id)), tenant_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Conflict not found")
     return orm_to_dict(row, _MEMORY_CONFLICT_FIELDS)
 
 
@@ -1861,13 +1890,24 @@ async def field_signature(request: Request) -> dict:
     Body: ``{tenant_id, caller_agent_id?, caller_tenant_id?, fleet_id?,
     include_scope_agent?}`` — the visibility arguments ``/list`` takes.
     Returns ``{count, embedded, newest, revision}`` over the rows the field
-    would place; ``revision`` moves on an edit.
+    would place; ``revision`` moves on an edit. Optional ``window`` (1-50000)
+    reads only the newest that many and adds ``more``, whether rows lie past
+    them; optional ``newer_than`` (ISO 8601 with a timezone) adds ``newer``,
+    the embedded rows among them written after it.
     """
     body: dict = await request.json()
     tenant_id = _require(body, "tenant_id")
     args = _field_scope_args(tenant_id, body)
+    window = _bounded_int(body, "window", 1, FIELD_SIGNATURE_MAX_WINDOW) if "window" in body else None
+    newer_than_raw = body.get("newer_than")
     try:
-        return await _svc.memory_field_signature(**args)
+        newer_than = datetime.fromisoformat(newer_than_raw) if newer_than_raw is not None else None
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=f"invalid newer_than: {exc}") from exc
+    if newer_than is not None and newer_than.tzinfo is None:
+        raise HTTPException(status_code=422, detail="newer_than must be timezone-aware")
+    try:
+        return await _svc.memory_field_signature(**args, window=window, newer_than=newer_than)
     except DBAPIError as exc:
         if getattr(exc.orig, "sqlstate", None) == "57014":
             logger.warning("Memory map signature exceeded its configured statement timeout")
@@ -1889,10 +1929,25 @@ async def field_page(request: Request) -> dict:
     ``/list`` exactly, so the field never places a row the caller's memory
     list would not show. Returns ``{rows, entities, next_cursor}``; each row's
     embedding is base64 little-endian float32 (``embedding_b64``).
+
+    Optional ``model_version`` adds each row's saved position under that
+    version (``x``, ``y``, ``cluster``, null when it has none) and its
+    ``row_version``, which a position computed from it must name when saved
+    (``POST /projections/positions``), and optional
+    ``embeddings`` (``all``, the default, ``unplaced`` or ``none``) picks which
+    rows ship their embedding. Without either, the answer is as before.
     """
     body: dict = await request.json()
     tenant_id = _require(body, "tenant_id")
     args = _field_scope_args(tenant_id, body)
+    model_version = body.get("model_version")
+    if model_version is not None and (not isinstance(model_version, str) or not 0 < len(model_version) <= 64):
+        raise HTTPException(status_code=422, detail="model_version must be a string of 1-64 characters")
+    embeddings = body.get("embeddings", "all")
+    if embeddings not in FIELD_PAGE_EMBEDDINGS:
+        raise HTTPException(
+            status_code=422, detail=f"embeddings must be one of {sorted(FIELD_PAGE_EMBEDDINGS)}"
+        )
     try:
         limit = max(1, min(int(body.get("limit", 2000)), 2000))
     except (TypeError, ValueError):
@@ -1908,7 +1963,14 @@ async def field_page(request: Request) -> dict:
         raise HTTPException(status_code=422, detail=f"invalid cursor fields: {exc}") from exc
     if cursor_ts is not None and cursor_ts.tzinfo is None:
         raise HTTPException(status_code=422, detail="cursor_ts must be timezone-aware")
-    return await _svc.memory_field_page(**args, limit=limit, cursor_ts=cursor_ts, cursor_id=cursor_id)
+    return await _svc.memory_field_page(
+        **args,
+        limit=limit,
+        cursor_ts=cursor_ts,
+        cursor_id=cursor_id,
+        model_version=model_version,
+        embeddings=embeddings,
+    )
 
 
 @router.post("/stats-breakdown")

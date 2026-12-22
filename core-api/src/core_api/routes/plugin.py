@@ -39,7 +39,6 @@ def _resolve_asset_root() -> Path:
 
 _asset_root = _resolve_asset_root()
 _plugin_dir = _asset_root / "plugin" / "src"
-_plugin_src = _plugin_dir / "index.ts"
 _plugin_files = [
     "index.ts",
     "prompt-section.ts",
@@ -59,11 +58,16 @@ _plugin_files = [
     "educate.ts",
     "context-engine.ts",
     "context-engine.internal.ts",
-    "agent-auth.ts",
     "health.ts",
     "install-id.ts",
+    "install-authority.ts",
+    "private-install-state.ts",
+    "install-agent-auth.ts",
+    "runtime-auth.ts",
+    "enroll-installation.ts",
     "identity.ts",
     "reconcile-skills.ts",
+    "skill-installations.ts",
     "keystones.ts",
     "openclaw-sdk-bridge.ts",
     "interview-buffer.ts",
@@ -484,7 +488,7 @@ fi
 
 if [ -z "$SRC_FILES" ] || [ -z "$ROOT_FILES" ]; then
   echo "WARNING: Could not fetch/parse /api/v1/plugin-manifest (python3 missing or endpoint unreachable). Falling back to hardcoded file list."
-  SRC_FILES="index.ts prompt-section.ts tools.ts tool-specs.ts version.ts env.ts transport.ts validation.ts config.ts paths.ts logger.ts resolve-agent.ts tool-definitions.ts deploy.ts heartbeat.ts educate.ts context-engine.ts context-engine.internal.ts agent-auth.ts health.ts install-id.ts identity.ts reconcile-skills.ts keystones.ts openclaw-sdk-bridge.ts interview-buffer.ts task-trail.ts user-agent.ts origin-usage.ts correction-notices.ts baton-notices.ts"
+  SRC_FILES="index.ts prompt-section.ts tools.ts tool-specs.ts version.ts env.ts transport.ts validation.ts config.ts paths.ts logger.ts resolve-agent.ts tool-definitions.ts deploy.ts heartbeat.ts educate.ts context-engine.ts context-engine.internal.ts health.ts install-id.ts install-authority.ts enroll-installation.ts private-install-state.ts install-agent-auth.ts runtime-auth.ts identity.ts reconcile-skills.ts skill-installations.ts keystones.ts openclaw-sdk-bridge.ts interview-buffer.ts task-trail.ts user-agent.ts origin-usage.ts correction-notices.ts baton-notices.ts"
   ROOT_FILES="openclaw.plugin.json tools.json skills/memclaw/SKILL.md skills/caura/SKILL.md"  # legacy-name-ok: fallback preserves the shipped dual-path skill manifest
 fi
 
@@ -702,6 +706,7 @@ echo "API URL:          $CAURA_API_URL"
 echo "Fleet ID:         $CAURA_FLEET_ID"
 echo "API Key:          {api_key_preview}"
 echo ""
+echo "Outbound calls remain held until you set CAURA_AUTH_MODE: managed, standalone or manual. See docs/plugin-upgrade.md; then restart."
 echo "Next: restart your OpenClaw gateway to activate the plugin."
 echo "  Linux:  systemctl --user restart openclaw-gateway"
 echo '  macOS:  launchctl kickstart -k "gui/$(id -u)/ai.openclaw.gateway"'

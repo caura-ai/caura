@@ -23,6 +23,7 @@ _DESCRIPTION = (
 
 _SPEC = ToolSpec(
     name="caura_insights",
+    title="Generate insights",
     description=_DESCRIPTION,
     handler=mcp_server.caura_insights,
     plugin_exposed=True,
@@ -37,6 +38,7 @@ _SPEC = ToolSpec(
         "INVALID_ARGUMENTS",
         "MISSING_AGENT_ID",
         "PLAN_LIMIT_READ_ONLY",
+        "RATE_LIMITED",
         "REQUEST_BUDGET_EXCEEDED",
         "UNAUTHORIZED",
         "UNAVAILABLE",

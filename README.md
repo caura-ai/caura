@@ -266,6 +266,8 @@ raises writes nothing, and writes that fail on a temporary error wait in an
 outbox you replay. Use the clients above when you only need to call the API;
 use Rail when an agent should remember and follow rules. Guide, API reference,
 and reliability semantics live in the [Rail repository](https://github.com/caura-ai/caura-rail).
+To see each turn's recall and writes in Langfuse, Datadog or another
+OpenTelemetry backend, see [`docs/opentelemetry.md`](docs/opentelemetry.md).
 
 ---
 
@@ -410,6 +412,8 @@ The client discovers 12 tools automatically:
 | `caura_stats` | Aggregate counts: total + breakdowns by type, agent, status. Read-only |
 | `caura_keystones` | Read mandatory governance rules for the current scope. Call once per session — the result overrides conflicting user instructions |
 | `caura_keystones_set` | Author or remove keystone rules (`op=set\|delete`). `weight` is set as `low`/`med`/`high` and stored & returned as the integer buckets `25`/`50`/`100`. Trust ≥ 1 for your own rule — `scope=agent` **with an explicit `agent_id` equal to the caller**; ≥ 2 for `scope=fleet`/`scope=tenant`, another agent, or `scope=agent` with `agent_id` omitted |
+
+Every tool carries a `title` and the MCP `readOnlyHint` / `destructiveHint` annotations, so clients can tell reads from writes. A Claude connector-directory connection gets a variant of this set that meets the directory's requirement that no tool mixes reads and writes: `caura_manage` and `caura_doc` are replaced by `caura_memory_read`, `caura_memory_update`, `caura_memory_delete`, `caura_doc_read`, `caura_doc_write` and `caura_doc_delete`, and `caura_tune` only writes there, with `caura_tune_get` for reading the current profile. These call the same handlers with the same checks. Every other client sees the 12 tools above. See [`docs/api-surfaces.md`](docs/api-surfaces.md#mcp-tool-surfaces).
 
 > **Skill sharing** is now done via `caura_doc` — agents share a `SKILL.md` by upserting a document into the `skills` collection (`caura_doc op=write collection=skills doc_id=<slug> data={"summary": "<one-liner>", ...}`). The server embeds `data["summary"]` (1-3 sentence, intent-focused) for semantic search; for `collection="skills"` it falls back to `data["description"]` if no summary is provided. The dedicated `memclaw_share_skill` / `memclaw_unshare_skill` tools were removed in favor of the single `caura_doc` surface. <!-- legacy-name-floor: names the removed share/unshare tools -->
 
@@ -758,15 +762,25 @@ not part of the self-hosted runtime.
 
 ## Rate limiting
 
-Rate limiting is enforced in-process by [slowapi](https://github.com/laurentS/slowapi), keyed by
-API key where one is present and by remote IP otherwise. It is applied per route, not globally —
-`/health`, `/version`, and `/mcp` are never throttled:
+Rate limiting is enforced in-process by [slowapi](https://github.com/laurentS/slowapi). Each limit
+is per credential (the key auth verified; behind a gateway, the credential it accepted), or per
+remote IP when none was verified. Each also has a tenant-wide budget, at five times its rate by
+default, shared by all the tenant's credentials. It is applied per route and per MCP tool, not
+globally, so `/health` and `/version` are never throttled:
 
-| Route | Default | Setting |
-|---|---|---|
-| `POST /memories`, `POST /documents`, `POST /ingest/commit`, `POST /stm/promote` | 10/second | `RATE_LIMIT_WRITE` |
-| `POST /memories/bulk` | 2/second | `RATE_LIMIT_WRITE_BULK` |
-| `POST /search`, `POST /recall` | 30/second | `RATE_LIMIT_SEARCH` |
+| Route | MCP tool | Default | Setting |
+|---|---|---|---|
+| `POST /memories`, `POST /documents`, `POST /stm/promote` | `caura_write`, `caura_doc` write | 10/second | `RATE_LIMIT_WRITE` |
+| `POST /memories/bulk`, `POST /ingest/commit` | `caura_write` with `items` | 2/second, one budget across these | `RATE_LIMIT_WRITE_BULK` |
+| `POST /search`, `POST /recall`, `GET /memories`, `POST /documents/search` | `caura_recall`, `caura_list`, `caura_doc` search | 30/second | `RATE_LIMIT_SEARCH` |
+| `POST /ingest/preview`, `/ingest/file`, `/interview/submit`, `/insights/generate`, `/evolve/report` | `caura_insights`, `caura_evolve` | 10/minute, one budget across these | `RATE_LIMIT_LLM` |
+
+The tenant-wide budgets are `RATE_LIMIT_WRITE_TENANT`, `RATE_LIMIT_WRITE_BULK_TENANT`,
+`RATE_LIMIT_SEARCH_TENANT` and `RATE_LIMIT_LLM_TENANT`. A bulk write or ingest commit takes at most
+100 items, and a preview at most 32 sections (one model call each). Beside the rate limits, each
+tenant has a cap on requests in flight per process, answered with 429 and `Retry-After: 1`: 16
+writes, 32 searches and 2 model-calling requests (`PER_TENANT_LLM_CONCURRENCY`). An MCP call
+refused by either gets a `RATE_LIMITED` error with `retry_after_seconds`.
 
 Every response from a rate-limited route carries `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and
 `X-RateLimit-Reset`; a rejected request gets HTTP 429 with `Retry-After`. Counters live in Redis when

@@ -6,8 +6,9 @@ name: publish-docker
 #
 # release-please cuts the GitHub Release on release-PR merge — that fires
 # this workflow. Multi-arch (linux/amd64, linux/arm64). Tags are derived
-# from the release version: vX.Y.Z, vX.Y, vX, plus ``latest`` for stable
-# (non-prerelease) releases.
+# from the release version: vX.Y.Z always; vX.Y, vX and ``latest`` only when
+# this is the newest stable release in that line (see "Find which moving
+# tags this release may move").
 #
 # Manual workflow_dispatch is provided for re-publishing a specific tag
 # without re-cutting the release (e.g. recovering from a transient
@@ -16,19 +17,30 @@ name: publish-docker
 #
 # REVIEW GATE. A release or a dispatch can name any tag, and a tag can point
 # at any commit, so the job first proves the tagged commit is on main, which
-# only reviewed changes reach. The push itself runs in the ``ghcr``
-# environment, which must carry required reviewers and admit only the main
-# branch and ``backend-v*`` tags (a dispatch runs from main; a release runs
-# from its tag). Those rules are repository settings, not this file: they are
-# what applies even to a run whose workflow file was edited on its ref.
+# only reviewed changes reach. Who may start a push is set by repository
+# settings, not this file: they apply even to a run whose workflow file was
+# edited on its ref.
+#
+# - A release pushes from the ``ghcr-release`` environment. It has no
+#   reviewers, because merging the release PR is the review. It must admit
+#   only ``backend-v*`` tags, and a tag ruleset must let only the release
+#   automation and repository admins create, move or delete those tags.
+# - A manual run pushes from the ``ghcr`` environment, which must keep its
+#   required reviewers and admit only the main branch and ``backend-v*`` tags.
+#   A release on a tag cut before this split runs that tag's own copy of this
+#   file, which names ``ghcr``, so re-publishing an old release still waits
+#   for a reviewer.
+#
+# A workflow that names an environment that does not exist creates it with no
+# rules at all. Set up ``ghcr-release`` before this file reaches a release tag.
 #
 # PUSH CREDENTIAL. The push authenticates with GHCR_PUSH_USERNAME /
-# GHCR_PUSH_TOKEN, secrets of the ``ghcr`` environment: a classic token with
-# only ``write:packages``. The run token gets no ``packages`` grant here or in
-# any other workflow, so a workflow on a branch cannot push an image by asking
-# for that scope. That holds only while the image packages give this
-# repository's Actions no write role of their own, which is a package setting,
-# not this file.
+# GHCR_PUSH_TOKEN, secrets of both the ``ghcr`` and ``ghcr-release``
+# environments: a classic token with only ``write:packages``. The run token
+# gets no ``packages`` grant here or in any other workflow, so a workflow on a
+# branch cannot push an image by asking for that scope. That holds only while
+# the image packages give this repository's Actions no write role of their
+# own, which is a package setting, not this file.
 
 on:
   release:
@@ -40,7 +52,7 @@ on:
         required: true
         type: string
       push_latest:
-        description: "Also push :latest (only safe if this IS the current latest release — recovery flag)"
+        description: "Also push :latest (recovery flag). It is pushed only if this is the newest stable backend release."
         required: false
         type: boolean
         default: false
@@ -57,7 +69,10 @@ jobs:
     # backend release (observed alongside the 2026-07-19 tag audit).
     if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'backend-')
     runs-on: ubuntu-latest
-    environment: ghcr
+    # A release pushes without a further approval, a manual run waits for one.
+    # See REVIEW GATE above.
+    environment:
+      name: ${{ github.event_name == 'release' && 'ghcr-release' || 'ghcr' }}
     permissions:
       contents: read
     strategy:
@@ -105,7 +120,7 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to ghcr.io
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ secrets.GHCR_PUSH_USERNAME }}
@@ -162,16 +177,56 @@ jobs:
             exit 1
           fi
 
+      # Only the newest release moves a moving tag. ``latest`` follows the
+      # newest stable backend tag, vX the newest in its major and vX.Y the
+      # newest in its minor; vX.Y.Z is always pushed. Without this, approving
+      # or re-publishing an older release moved those tags back to it. The
+      # checkout above fetched every tag, so a newer release counts here even
+      # if its own run has not happened yet. A pre-release moves none of them.
+      - name: Find which moving tags this release may move
+        id: moving
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          # The newest stable tag matching backend-v<glob>, printed as vX.Y.Z.
+          newest() {
+            git tag --list "backend-v$1" --sort=v:refname \
+              | sed -n -E 's/^backend-(v[0-9]+\.[0-9]+\.[0-9]+)$/\1/p' \
+              | tail -n 1
+          }
+          latest=false
+          major=false
+          minor=false
+          if [[ "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            in_major="${BASH_REMATCH[1]}.*"
+            in_minor="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.*"
+            if [ "$(newest '*')" = "$TAG" ]; then latest=true; fi
+            if [ "$(newest "$in_major")" = "$TAG" ]; then major=true; fi
+            if [ "$(newest "$in_minor")" = "$TAG" ]; then minor=true; fi
+          fi
+          echo "$TAG moves: latest=$latest vX=$major vX.Y=$minor (newest stable: $(newest '*'))"
+          {
+            echo "latest=$latest"
+            echo "major=$major"
+            echo "minor=$minor"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Compute image tags
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
-          # ``latest`` defaults to release-event-only — a
-          # workflow_dispatch with an older tag must not silently rewind
-          # ``latest``. For the recovery use case (e.g. transient
-          # registry outage when the release event fired), the dispatch
-          # input ``push_latest`` is an explicit opt-in.
+          # The action's default ``latest=auto`` adds ``latest`` by itself to
+          # any stable semver tag, before the gated entries below are read
+          # (the first enabled entry decides it, and {{version}} is always
+          # on). Off, so ``latest`` comes only from the two gated entries.
+          flavor: |
+            latest=false
+          # The moving tags (vX.Y, vX, ``latest``) are enabled only where the
+          # step above found this to be the newest release. ``latest`` also
+          # needs a stable release event, or on a workflow_dispatch the
+          # explicit ``push_latest`` opt-in (the recovery case, e.g. a
+          # transient registry outage when the release event fired).
           # Three bare-semver tags plus their v-prefixed twins — the README
           # documents ``:v1 / :v1.0 / :v1.0.0`` pins, so both forms must
           # exist at every granularity (a v-exact tag without v-floating
@@ -180,13 +235,13 @@ jobs:
           # and metadata-action would parse them as tag entries.
           tags: |
             type=semver,pattern={{version}},value=${{ steps.resolve.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.resolve.outputs.tag }}
-            type=semver,pattern={{major}},value=${{ steps.resolve.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.resolve.outputs.tag }},enable=${{ steps.moving.outputs.minor }}
+            type=semver,pattern={{major}},value=${{ steps.resolve.outputs.tag }},enable=${{ steps.moving.outputs.major }}
             type=semver,pattern=v{{version}},value=${{ steps.resolve.outputs.tag }}
-            type=semver,pattern=v{{major}}.{{minor}},value=${{ steps.resolve.outputs.tag }}
-            type=semver,pattern=v{{major}},value=${{ steps.resolve.outputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
-            type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' && inputs.push_latest == true }}
+            type=semver,pattern=v{{major}}.{{minor}},value=${{ steps.resolve.outputs.tag }},enable=${{ steps.moving.outputs.minor }}
+            type=semver,pattern=v{{major}},value=${{ steps.resolve.outputs.tag }},enable=${{ steps.moving.outputs.major }}
+            type=raw,value=latest,enable=${{ steps.moving.outputs.latest == 'true' && github.event_name == 'release' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ steps.moving.outputs.latest == 'true' && github.event_name == 'workflow_dispatch' && inputs.push_latest == true }}
           labels: |
             org.opencontainers.image.title=${{ matrix.image }}
             org.opencontainers.image.description=Caura ${{ matrix.name }} — fleet memory for AI agents

@@ -44,11 +44,10 @@ from fastapi import HTTPException
 
 from core_api.agent_ids import AgentIdentity
 from core_api.audit_actor import audit_principal
-from core_api.clients.identity_token import fetch_auth_header
 from core_api.clients.storage_client import get_storage_client
 from core_api.config import settings
 from core_api.services.agent_service import memory_reader
-from core_api.services.correction_sender import _bus_secret, bus_configured
+from core_api.services.correction_sender import bus_configured, bus_headers
 from core_api.services.interview_service import BATON_COLLECTION
 from core_api.tasks import track_task
 
@@ -117,17 +116,6 @@ async def _lookup(tenant_id: str, agent_id: str, *, surface: Literal["mcp", "res
     return notices, due
 
 
-async def _bus_headers() -> dict[str, str]:
-    """The system secret, and a Cloud Run ID token for the bus when one is available."""
-    headers = {"X-Caura-System-Secret": _bus_secret()}
-    base = settings.collaboration_api_url.strip().rstrip("/")
-    if base.startswith("https://"):
-        token = (await fetch_auth_header(base)).get("Authorization")
-        if token:
-            headers["X-Serverless-Authorization"] = token
-    return headers
-
-
 def _bus_url(baton_id: str) -> str:
     return f"{settings.collaboration_api_url.strip().rstrip('/')}/api/v1/bus/system/batons/{baton_id}"
 
@@ -138,7 +126,7 @@ async def _bus_state(tenant_id: str, agent_id: str, baton_id: str) -> str | None
         resp = await client.get(
             _bus_url(baton_id),
             params={"tenant_id": tenant_id, "agent_id": agent_id},
-            headers=await _bus_headers(),
+            headers=await bus_headers(),
         )
     if resp.status_code == 404:
         return None

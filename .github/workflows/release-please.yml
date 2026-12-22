@@ -12,7 +12,8 @@ name: release-please
 # is stored only in the `release-please` environment, whose deployment rule
 # admits the main branch alone, so no other ref's workflow can read it. The
 # minted token is further narrowed to this repository and those three
-# permissions.
+# permissions. dependabot-approve.yml is the one other workflow that mints a
+# token from this key, narrowed to Pull requests alone.
 
 on:
   push:
@@ -50,7 +51,7 @@ jobs:
       # is treated as an external user and triggers workflows as expected.
       - name: Mint App token
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           # The caura-release App's Client ID. It is public, so it lives here; only
           # the private key is a secret.

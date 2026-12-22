@@ -304,7 +304,11 @@ ADMIN_PLANE_ROUTERS = frozenset(
         "org_deletion",
         "lifecycle",
         "skills_inbox",
+        "skill_delivery",
         "scheduler_lease",
+        # Internal fetch matching and the daily purge use the system-admin
+        # credential.
+        "keystone_fetches",
         # POST /telemetry/rotate resets the install's anonymous heartbeat
         # identity: an operator concern, refused to agent credentials.
         "telemetry",
@@ -385,7 +389,8 @@ WRITE_GATE_ALLOWLIST: dict[str, str] = {
     ),
     "POST /api/v1/documents/query": "read: POST-bodied query, gated by enforce_readable_tenant",
     "POST /api/v1/documents/search": "read: POST-bodied query, gated by enforce_readable_tenant",
-    "POST /api/v1/skills/installable": "read: POST-bodied query, gated by enforce_readable_tenant",
+    "POST /api/v1/interview/cursor": "read: credential-owned cursor, gated by cursor_read_access",
+    "POST /api/v1/skills/installable": "read: receiver-bound manifest, gated by enforce_tenant and approved_installable_skills",
     # Unauthenticated bootstrap. These take no ``auth`` parameter at all — they
     # render an install script for a machine that does not have a credential
     # yet, which is the whole point. Nothing tenant-scoped is written.
@@ -422,6 +427,10 @@ PLANE_GATE_ALLOWLIST: dict[str, str] = {
     # that, and keeps agent credentials working on the nodes bound to them.
     "POST /api/v1/fleet/heartbeat": "node-plane: the plugin's own check-in",
     "POST /api/v1/fleet/commands/{command_id}/result": "node-plane: the plugin's own ack",
+    "POST /api/v1/skills/installations": (
+        "node-plane: current credential/node and historical approval bound; "
+        "covered by tests/test_skill_installation_results.py"
+    ),
     # SELF-plane. An agent tuning its OWN search profile is the documented
     # behaviour behind MCP ``caura_tune``, and this route is what the plugin's
     # tool PATCHes. The route enforces the narrower rule itself: an agent
@@ -441,7 +450,6 @@ PLANE_GATE_ALLOWLIST: dict[str, str] = {
     # credential clears it. That is the same deployment caveat the plane gate
     # itself carries — standalone shares one key and ``X-Agent-ID`` is
     # caller-supplied, so there is no agent/tenant boundary there to protect.
-    "POST /api/v1/skills-inbox/{slug:path}/approve": "admin-only via _require_inbox_admin",
     "POST /api/v1/skills-inbox/{slug:path}/reject": "admin-only via _require_inbox_admin",
     "POST /api/v1/skills-inbox/{slug:path}/quarantine": "admin-only via _require_inbox_admin",
     "POST /api/v1/skills-inbox/{slug:path}/defer": "admin-only via _require_inbox_admin",

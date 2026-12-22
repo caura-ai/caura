@@ -17,6 +17,7 @@ from core_api.constants import API_KEY_HEADER
 from core_api.errors import coded_detail
 from core_api.heartbeat.clients import record as _record_client_family
 from core_api.http_security import credential_matches
+from core_api.middleware.rate_limit import gateway_bucket_name
 from core_api.suppression import is_tenant_suppressed
 from core_api.tenant_context import set_current_tenant
 
@@ -635,6 +636,63 @@ class AuthContext:
             )
 
 
+def require_tenant(auth: AuthContext, explicit_tenant_id: str | None = None) -> str:
+    """The concrete tenant a route acts on (WT-4), for the STM and skills-inbox routes.
+
+    ``AuthContext.tenant_id`` is typed ``str | None`` because some bootstrap
+    paths land there pre-auth, but so does the OSS admin path (auth Path 1),
+    which deliberately builds ``AuthContext(tenant_id=None, is_admin=True)``.
+    Treating both as "missing tenant -> 401" told the most privileged
+    credential it did not authenticate.
+
+    Resolution order:
+
+    - Tenant-scoped credential (``auth.tenant_id`` set): the key's own tenant
+      wins. A conflicting explicit ``?tenant_id=`` is a 403; a tenant key must
+      not act on another tenant.
+    - Admin credential (no tenant of its own): acts on the tenant it names via
+      ``?tenant_id=``. Naming none is a 400 (a REQUEST problem: the credential
+      IS authenticated, so never 401).
+    - Neither: genuinely unauthenticated bootstrap context -> 401.
+
+    The mismatch comparison happens BEFORE any lookup, on the two strings
+    alone, so a caller cannot use the 403/404 split to learn whether a named
+    tenant exists. Returning the narrowed ``str`` lets mypy verify the
+    downstream calls without ``cast``s.
+    """
+    if auth.tenant_id:
+        if explicit_tenant_id is not None and explicit_tenant_id != auth.tenant_id:
+            # Neither id appears in the message, deliberately. The
+            # credential's own tenant is a binding its holder was not
+            # necessarily told (embedded and shared keys), so echoing it
+            # discloses it to anyone holding the key; the requested tenant
+            # is caller-controlled input, and reflecting it into a body
+            # that also lands in logs is a log-injection surface (and a
+            # stored-XSS one wherever an operator UI renders a detail
+            # string). ``!r`` quotes, it does not sanitize. Neither value
+            # is actionable anyway: clients branch on the machine-readable
+            # ``TENANT_MISMATCH`` prefix, not on the prose.
+            raise HTTPException(
+                status_code=403,
+                detail=coded_detail(
+                    errors.AUTH_TENANT_MISMATCH,
+                    "TENANT_MISMATCH — this credential is not scoped to the requested tenant.",
+                ),
+            )
+        return auth.tenant_id
+    if getattr(auth, "is_admin", False):
+        if explicit_tenant_id:
+            return explicit_tenant_id
+        raise HTTPException(
+            status_code=400,
+            detail="admin credential must name a tenant — pass ?tenant_id=",
+        )
+    raise HTTPException(
+        status_code=401,
+        detail=coded_detail(errors.AUTH_UNAUTHENTICATED, "UNAUTHENTICATED — auth context has no tenant_id"),
+    )
+
+
 def _parse_csv_header(value: str | None) -> list[str]:
     """Parse a comma-separated header value into a stripped, non-empty list."""
     if not value:
@@ -713,27 +771,6 @@ def _set_rate_limit_key(request: Request, value: str) -> None:
         request.state.rate_limit_key = value
     except AttributeError:
         pass
-
-
-def _gateway_rate_limit_key(request: Request, tenant_id: str) -> str:
-    """The bucket for a request the gateway authenticated (Path 4 behind the secret).
-
-    Core-api cannot tell which credential the gateway accepted: its auth
-    subrequest tries a JWT bearer, then the session cookie, then ``X-API-Key``,
-    and forwards all of them unchanged. So a credential names the bucket only
-    when it is the request's sole one (``X-API-Key`` or ``Authorization``, and no
-    cookie), since the gateway can only have accepted that. Otherwise the bucket
-    is the identity the gateway set, which it overwrites on every request like
-    ``X-Agent-ID`` and ``X-Org-Role``: tenant, user, agent and install.
-    """
-    api_key = request.headers.get("x-api-key") or ""
-    authorization = request.headers.get("authorization") or ""
-    if not request.headers.get("cookie") and bool(api_key) != bool(authorization):
-        bearer = authorization[len("Bearer ") :] if authorization.startswith("Bearer ") else ""
-        if api_key or bearer:
-            return f"credential:{api_key or bearer}"
-    identity = [request.headers.get(h) or "" for h in ("x-user-id", "x-agent-id", "x-install-uuid")]
-    return "identity:" + "|".join([tenant_id, *identity])
 
 
 async def get_auth_context(
@@ -907,7 +944,7 @@ async def _resolve_auth_context(request: Request, key: str | None) -> AuthContex
         if gw_secret:
             # Through the gateway. Without a secret these headers are the
             # caller's own and name no bucket, so the limiter falls back to IP.
-            _set_rate_limit_key(request, _gateway_rate_limit_key(request, tenant_id))
+            _set_rate_limit_key(request, gateway_bucket_name(request.headers.get, tenant_id))
         await _block_if_suppressed(tenant_id)
         # Cross-tenant credentials carry a list of readable tenants via
         # ``X-Readable-Tenant-IDs``. The home tenant was just checked

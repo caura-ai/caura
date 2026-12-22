@@ -675,7 +675,7 @@ async def test_bus_calls_carry_a_cloud_run_id_token_for_an_https_bus(
         "collaboration_api_url",
         "https://staging-caura-collaboration-x.a.run.app/",
     )
-    assert await cs._bus_headers() == {
+    assert await cs.bus_headers() == {
         "X-Caura-System-Secret": "s3cret",
         "X-Serverless-Authorization": "Bearer id-token",
     }
@@ -692,12 +692,12 @@ async def test_no_id_token_off_cloud_run_or_over_plain_http(monkeypatch) -> None
     monkeypatch.setattr(cs, "_bus_secret", lambda: "s3cret")
     monkeypatch.setattr(cs.settings, "collaboration_api_url", "https://bus.example")
     monkeypatch.setattr(cs, "fetch_auth_header", _none)
-    assert await cs._bus_headers() == {"X-Caura-System-Secret": "s3cret"}
+    assert await cs.bus_headers() == {"X-Caura-System-Secret": "s3cret"}
     monkeypatch.setattr(
         cs.settings, "collaboration_api_url", "http://collaboration:8000"
     )
     monkeypatch.setattr(cs, "fetch_auth_header", _never)
-    assert await cs._bus_headers() == {"X-Caura-System-Secret": "s3cret"}
+    assert await cs.bus_headers() == {"X-Caura-System-Secret": "s3cret"}
 
 
 async def test_a_send_posts_the_id_token_to_the_bus(monkeypatch) -> None:

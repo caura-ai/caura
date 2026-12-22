@@ -64,7 +64,7 @@ from core_api.middleware.idempotency import (
     release_claim_on_error,
 )
 from core_api.middleware.per_tenant_concurrency import per_tenant_slot
-from core_api.middleware.rate_limit import search_limit, write_bulk_limit, write_limit
+from core_api.middleware.rate_limit import llm_limit, search_limit, write_bulk_limit, write_limit
 from core_api.pagination import cursor_sortable, decode_cursor, encode_cursor
 from core_api.schemas import (
     BatonNotice,
@@ -98,6 +98,7 @@ from core_api.services.agent_identity import reserved_write_refusal
 from core_api.services.agent_scope import explain_agent_scope
 from core_api.services.agent_service import (
     authorize_memory_access,
+    bound_to_no_fleet,
     broker_label,
     broker_owned_agent_id,
     enforce_delete,
@@ -109,11 +110,18 @@ from core_api.services.agent_service import (
     get_or_create_agent,
     lookup_agent,
     memory_reader,
+    readable_without_a_fleet,
     refuse_restricted_reader,
     resolve_read_fleet_gate,
     resolve_write_agent,
 )
-from core_api.services.audit_service import log_action, log_cross_tenant_read
+from core_api.services.audit_service import (
+    log_action,
+    log_cross_tenant_read,
+    log_pinned_cross_tenant_read,
+    log_widened_cross_tenant_read,
+    rows_per_tenant,
+)
 from core_api.services.caller_identity import enforce_named_agent_ownership, missing_agent_id_error
 from core_api.services.correction_notices import finish_notices, start_notices
 from core_api.services.ingest_service import (
@@ -132,7 +140,9 @@ from core_api.services.memory_exposure import schedule_exposure
 from core_api.services.memory_field import (
     FIELD_DEFAULT_LIMIT,
     FIELD_MAX_LIMIT,
+    SINCE_MAX,
     FieldBusyError,
+    FieldPreparingError,
     get_memory_field,
 )
 from core_api.services.memory_service import (
@@ -143,6 +153,7 @@ from core_api.services.memory_service import (
     soft_delete_memory,
     update_memory,
 )
+from core_api.services.receipt_validation import annotate_memory_receipts
 from core_api.services.release_replay import REPLAY_TASK, replay_released_write
 from core_api.services.system_metadata import extract_system_metadata
 from core_api.services.task_tracker import tracked_task
@@ -700,6 +711,9 @@ async def list_memories(
 
     has_more = len(rows) > limit
     items = [_memory_to_out(m) for m in rows[:limit]]
+    items = await annotate_memory_receipts(
+        items, authorized_tenant_ids=set(list_payload["readable_tenant_ids"] or [tenant_id])
+    )
 
     next_cursor = None
     # OSS 09/02 L-23 — only mint a cursor this endpoint would accept back.
@@ -727,6 +741,11 @@ async def list_memories(
             source_tenants=source_tenants,
             surface="rest_memories_list",
             result_count_by_tenant=counts,
+        )
+    if tenant_id_explicit:
+        # A list pinned to a sibling tenant reads that tenant alone.
+        await log_pinned_cross_tenant_read(
+            auth, tenant_id, surface="rest_memories_list", result_count=len(items)
         )
 
     return PaginatedMemoryResponse(items=items, next_cursor=next_cursor)
@@ -834,6 +853,8 @@ async def memory_stats(
     # Type/agent/status breakdown (GROUPING SETS) via core-storage-api. Aggregates
     # across the readable set when the caller has cross-tenant read AND didn't pin
     # tenant_id; pinning to a specific tenant returns just that tenant's stats.
+    # scope='agent' is home-tenant by definition — same rule as the list route.
+    widened = auth.is_cross_tenant_read and not tenant_id_explicit and scope != "agent"
     stats = await get_storage_client().memory_stats_breakdown(
         {
             "tenant_id": tenant_id,
@@ -858,17 +879,20 @@ async def memory_stats(
             # still due to change the store. REST-only; MCP ``caura_stats``
             # keeps its shape.
             "include_pending": True,
-            # scope='agent' is home-tenant by definition — same rule as the list route.
-            "readable_tenant_ids": (
-                auth.readable_tenant_ids
-                if auth.is_cross_tenant_read and not tenant_id_explicit and scope != "agent"
-                else None
-            ),
+            "readable_tenant_ids": auth.readable_tenant_ids if widened else None,
             # M-94: the agent's own private rows are those in its home tenant,
             # which ``tenant_id`` is not on a read pinned to a sibling.
             "caller_tenant_id": auth.tenant_id,
         }
     )
+    if widened:
+        await log_widened_cross_tenant_read(
+            auth, surface="rest_memories_stats", result_count_by_tenant=stats.get("by_tenant")
+        )
+    elif tenant_id_explicit:
+        await log_pinned_cross_tenant_read(
+            auth, tenant_id, surface="rest_memories_stats", result_count=stats.get("total")
+        )
     return await _settle_without_an_embedder(stats, tenant_id)
 
 
@@ -976,6 +1000,15 @@ async def memory_field(
         le=FIELD_MAX_LIMIT,
         description=f"Most recent memories to place, 1-{FIELD_MAX_LIMIT}.",
     ),
+    since: datetime | None = Query(
+        default=None,
+        description=(
+            "Only memories created after this time (ISO 8601 with a timezone), newest first, "
+            f"at most {SINCE_MAX}, positioned on the saved layout for an open map to merge in. "
+            "`clusters` is then empty, and `truncated` asks for a full reload. Poll with the "
+            "response's `next_since`, which holds back for memories not placed yet."
+        ),
+    ),
     auth: AuthContext = Depends(get_auth_context),
 ):
     """A 2D map layout of the caller's memories, computed from their embeddings.
@@ -990,11 +1023,20 @@ async def memory_field(
 
     Same tenant check, fleet-read gate and visibility scoping as
     ``GET /memories``, so the map never places a memory the caller's list would
-    not show. Results are cached in-process for a few minutes and recomputed
-    when a memory is written, edited, embedded, deleted or changes status.
-    A build is costly, so a process runs only a few at once and one per
-    tenant; requests for a map being built wait for it, and any other
-    answers 429 with ``Retry-After``. Declared before
+    not show.
+
+    Positions come from the tenant's saved layout, fitted once and placed
+    with the saved model as memories arrive, so a new memory appears without
+    a rebuild and no point moves. ``layout_version`` names that layout and
+    changes only when it is refitted, which happens in the background once the
+    tenant has grown by a quarter; an open map polls with ``since`` for the
+    memories written after it, passing each response's ``next_since``, and
+    reloads when ``layout_version`` changes or ``truncated`` is set. A tenant's first request fits it: inline
+    for a tenant with up to a few thousand embedded memories, and in the
+    background for a larger one, when requests answer 429 with
+    ``Retry-After`` until the layout is saved. Responses are cached
+    in-process for a few minutes and rebuilt when a memory is written,
+    edited, embedded, deleted or changes status. Declared before
     ``/memories/{memory_id}`` so ``field`` is not parsed as an id.
     """
     auth.enforce_readable_tenant(tenant_id)
@@ -1011,8 +1053,16 @@ async def memory_field(
         "caller_tenant_id": auth.tenant_id,
         "fleet_id": fleet_id,
     }
+    if since is not None and since.tzinfo is None:
+        raise HTTPException(status_code=422, detail="since must include a timezone")
     try:
-        return await get_memory_field(scope_body, limit=limit)
+        return await get_memory_field(scope_body, limit=limit, since=since)
+    except FieldPreparingError:
+        raise HTTPException(
+            status_code=429,
+            detail="The memory map is being prepared; retry shortly.",
+            headers={"Retry-After": "5"},
+        ) from None
     except FieldBusyError:
         raise HTTPException(
             status_code=429,
@@ -1066,9 +1116,10 @@ async def list_held_memories(
     if len(rows) > limit:
         last = rows[limit - 1]
         next_cursor = encode_cursor(datetime.fromisoformat(last["created_at"]), UUID(last["id"]))
-    return HeldMemoryPage(
-        items=[_memory_to_out(m) for m in rows[:limit]], next_cursor=next_cursor, total=page["total"]
+    items = await annotate_memory_receipts(
+        [_memory_to_out(m) for m in rows[:limit]], authorized_tenant_ids={tenant_id}
     )
+    return HeldMemoryPage(items=items, next_cursor=next_cursor, total=page["total"])
 
 
 @router.post("/memories/rollback-session", response_model=SessionRollbackResponse)
@@ -1421,7 +1472,7 @@ async def get_memory(
                 },
             )
 
-    return {
+    result = {
         "id": memory["id"],
         "tenant_id": memory["tenant_id"],
         "fleet_id": memory["fleet_id"],
@@ -1464,6 +1515,9 @@ async def get_memory(
         "embedding_preview": detail["embedding_preview"],
         "embedding_stats": detail["embedding_stats"],
     }
+    [result] = await annotate_memory_receipts([result], authorized_tenant_ids={tenant_id})
+    await log_pinned_cross_tenant_read(auth, tenant_id, surface="rest_memory_get", result_count=1)
+    return result
 
 
 @router.get("/memories/{memory_id}/exposure", responses={200: {"model": _oar.MemoryExposureResponse}})
@@ -1655,6 +1709,10 @@ async def get_contradictions(
     # state — collapse to the single check.
     detection_status = "completed" if contradictions else "pending"
 
+    # The memory itself, plus each linked row whose content preview is served.
+    await log_pinned_cross_tenant_read(
+        auth, tenant_id, surface="rest_memory_contradictions", result_count=1 + len(contradictions)
+    )
     return {
         "memory_id": str(memory_id),
         "status": memory.get("status"),
@@ -2110,7 +2168,10 @@ async def _write_memories_bulk_inner(
                 # the write gate asks for are the broker's word, so only the
                 # broker's credential is taken at it.
                 create_memories_bulk(
-                    body, bulk_attempt_id=bulk_attempt_id, from_broker=auth.is_install_credential
+                    body,
+                    bulk_attempt_id=bulk_attempt_id,
+                    from_broker=auth.is_install_credential,
+                    broker_install_uuid=auth.install_uuid if auth.is_install_credential else None,
                 ),
                 timeout=bulk_budget,
             )
@@ -3083,6 +3144,7 @@ async def _search_inner(
     # asking later would report every typo as a known agent. Stays empty for an
     # admin credential, which skips the block entirely.
     _agent_reg: dict = {}
+    _fleetless = False
     if auth.tenant_id:  # skip for admin
         if eff_agent_id:
             fleet_id_hint = body.fleet_ids[0] if body.fleet_ids and len(body.fleet_ids) == 1 else None
@@ -3093,6 +3155,8 @@ async def _search_inner(
             # that agent (see ``_gate_fleet_read``).
             if not auth.is_person:
                 refuse_restricted_reader(_agent, eff_agent_id)
+            # No fleet to pin to: filtered after the search instead (as MCP recall).
+            _fleetless = not auth.is_person and bound_to_no_fleet(_agent, body.fleet_ids)
             if not body.fleet_ids and _agent.get("fleet_id") and _agent.get("trust_level", 0) < 2:
                 body.fleet_ids = [_agent["fleet_id"]]  # Force fleet scoping for trust < 2
             # EVERY requested fleet, not just the single-fleet case. Gating only
@@ -3196,6 +3260,8 @@ async def _search_inner(
             verified_only=body.verified_only,
             baton_id=body.baton_id,
         )
+        if _fleetless and results:
+            results = [hit for hit in results if readable_without_a_fleet(hit)]
     except HTTPException:
         # Auth / tenant errors raised downstream are expected outcomes,
         # not DB/network failures — don't flag them as ``error=True``.
@@ -3229,6 +3295,11 @@ async def _search_inner(
                     "cancelled": cancelled,
                 },
             )
+    # A cross-tenant credential searches every tenant it can read, whichever
+    # ``tenant_id`` the body names (``readable_tenant_ids`` above).
+    await log_widened_cross_tenant_read(
+        auth, surface="rest_search", result_count_by_tenant=rows_per_tenant(results)
+    )
     # CAURA-723 — after the search, so a successful one pays nothing: the
     # storage probe fires only when ``results`` came back empty, and the
     # deregistered case is answered from ``_agent_reg`` with no query at all.
@@ -3317,9 +3388,26 @@ async def _ingest_preview_agent_id(auth: AuthContext, tenant_id: str, claimed_id
     return agent_id
 
 
+async def _run_preview(auth: AuthContext, body: IngestRequest) -> dict:
+    """Run a preview in one of the tenant's model slots and meter its model calls.
+
+    One ``ingest`` unit per extraction call, which is one per section; a cached
+    or too-short preview makes none. Skipped for the admin key, as every other
+    meter in this module is.
+    """
+    async with per_tenant_slot("llm", body.tenant_id):
+        result = await ingest_preview(body)
+    if auth.tenant_id and (calls := result.get("sections")):
+        await check_and_increment(body.tenant_id, "ingest", calls)
+    return result
+
+
 @router.post("/ingest/preview", responses={200: {"model": _oar.IngestPreviewResponse}})
+@llm_limit
 async def ingest_preview_endpoint(
+    request: Request,
     body: IngestRequest,
+    response: Response,
     auth: AuthContext = Depends(get_auth_context),
 ):
     """Extract facts from a URL or text for preview (no writes).
@@ -3330,11 +3418,11 @@ async def ingest_preview_endpoint(
     auth.enforce_usage_limits()
     auth.enforce_tenant(body.tenant_id)
     body.agent_id = await _ingest_preview_agent_id(auth, body.tenant_id, body.agent_id)
-    return await ingest_preview(body)
+    return await _run_preview(auth, body)
 
 
 @router.post("/ingest/commit", responses={200: {"model": _oar.IngestCommitResponse}})
-@write_limit
+@write_bulk_limit
 async def ingest_commit_endpoint(
     request: Request,
     body: IngestCommitRequest,
@@ -3409,7 +3497,10 @@ async def ingest_commit_endpoint(
 
 
 @router.post("/ingest/file", responses={200: {"model": _oar.IngestPreviewResponse}})
+@llm_limit
 async def ingest_file_endpoint(
+    request: Request,
+    response: Response,
     file: UploadFile = File(...),
     tenant_id: str = Form(...),
     focus: str | None = Form(None),
@@ -3466,7 +3557,7 @@ async def ingest_file_endpoint(
     kwargs["source_uri"] = f"upload:{filename}" if filename else "upload"
     req = IngestRequest(**kwargs)
     req.agent_id = await _ingest_preview_agent_id(auth, tenant_id, req.agent_id)
-    return await ingest_preview(req)
+    return await _run_preview(auth, req)
 
 
 @router.post("/ingest/undo/{run_id}", responses={200: {"model": _oar.IngestUndoResponse}})
@@ -3566,6 +3657,7 @@ async def recall_endpoint(
     await enforce_named_agent_ownership(auth, eff_agent_id)
     _agent = None
     _agent_reg: dict = {}  # CAURA-723 — see /search
+    _fleetless = False
     if auth.tenant_id:
         if eff_agent_id:
             fleet_id_hint = body.fleet_ids[0] if body.fleet_ids and len(body.fleet_ids) == 1 else None
@@ -3575,6 +3667,8 @@ async def recall_endpoint(
             # Trust 0 reads nothing, as on /search.
             if not auth.is_person:
                 refuse_restricted_reader(_agent, eff_agent_id)
+            # No fleet to pin to: filtered after the search instead (as MCP recall).
+            _fleetless = not auth.is_person and bound_to_no_fleet(_agent, body.fleet_ids)
             if not body.fleet_ids and _agent.get("fleet_id") and _agent.get("trust_level", 0) < 2:
                 body.fleet_ids = [_agent["fleet_id"]]
             # Both halves matter and they are independent: EVERY requested
@@ -3669,6 +3763,12 @@ async def recall_endpoint(
         empty_hint_ctx=empty_hint_ctx,
         verified_only=body.verified_only,
         baton_id=body.baton_id,
+    )
+    if _fleetless and memories:
+        memories = [hit for hit in memories if readable_without_a_fleet(hit)]
+    # Widened exactly as /search is, so audited the same way.
+    await log_widened_cross_tenant_read(
+        auth, surface="rest_recall", result_count_by_tenant=rows_per_tenant(memories)
     )
 
     # CAURA-723 — same shape as /search, and before the LLM brief so a
@@ -3938,6 +4038,8 @@ async def admin_list_memories(
     page = rows[:limit]
     # ``_memory_to_out`` accepts either an ORM row or a storage dict.
     items = [_memory_to_out(r) for r in page]
+    # enforce_admin above authorizes every served tenant.
+    items = await annotate_memory_receipts(items, authorized_tenant_ids={row["tenant_id"] for row in page})
 
     next_cursor = None
     # OSS 09/02 L-23 — same pairing as ``GET /memories``: mint only what the

@@ -38,6 +38,7 @@ configure_logging(
 )
 
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from core_storage_api.database.init import dispose_engines, get_engine, init_database
 from core_storage_api.database.migration_postconditions import MIGRATION_POSTCONDITIONS
@@ -60,11 +61,13 @@ from core_storage_api.routers import (
     health_router,
     idempotency_router,
     insights_router,
+    keystone_fetches_router,
     keystones_router,
     lifecycle_audit_router,
     memories_router,
     organization_settings_router,
     preview_router,
+    projections_router,
     purge_router,
     reports_router,
     skill_factory_router,
@@ -75,6 +78,8 @@ from core_storage_api.routers import (
     usage_router,
     value_router,
 )
+from core_storage_api.routers.background_work import router as background_work_router
+from core_storage_api.routers.skill_delivery import router as skill_delivery_router
 
 logger = logging.getLogger(__name__)
 
@@ -329,6 +334,28 @@ def create_app() -> FastAPI:
             raise exc
         return JSONResponse(status_code=422, content={"detail": "request body must be valid JSON"})
 
+    @app.exception_handler(DBAPIError)
+    async def _connection_lost_handler(request: Request, exc: DBAPIError) -> JSONResponse:
+        # An open database connection went away under the request, which is
+        # what ``connection_invalidated`` says: a Cloud Run outbound reset
+        # (``database.connection_loss``). A read is safe to repeat, so it
+        # answers 503 and core-api's GET retry repeats it. Every other method
+        # keeps its 500: core-api also repeats a 503 for PATCH, DELETE and
+        # idempotent POSTs, and a write whose COMMIT was in flight may have
+        # committed. A connection that could not be opened at all has had its
+        # retries already, and any other database error happens again, so both
+        # are re-raised to stay the 500 they were.
+        if request.method not in ("GET", "HEAD") or not exc.connection_invalidated:
+            raise exc
+        logger.warning(
+            "Database connection lost during %s %s; answered 503", request.method, request.url.path
+        )
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "1"},
+            content={"detail": "database connection lost; retry"},
+        )
+
     # Order matters: Starlette executes middlewares in reverse registration
     # order (last added = outermost). Register the reader filter first, then the
     # credential boundary, and CORS last. CORS can then answer browser preflight
@@ -372,7 +399,9 @@ def create_app() -> FastAPI:
     app.include_router(entities_router, prefix=prefix)
     app.include_router(agents_router, prefix=prefix)
     app.include_router(documents_router, prefix=prefix)
+    app.include_router(skill_delivery_router, prefix=prefix)
     app.include_router(keystones_router, prefix=prefix)
+    app.include_router(keystone_fetches_router, prefix=prefix)
     app.include_router(fleet_router, prefix=prefix)
     app.include_router(audit_router, prefix=prefix)
     app.include_router(reports_router, prefix=prefix)
@@ -425,6 +454,7 @@ def create_app() -> FastAPI:
     # totals, flushed by core-api and core-worker. Cross-tenant / RLS-free
     # like the two above; each row names its tenant.
     app.include_router(usage_router, prefix=prefix)
+    app.include_router(background_work_router, prefix=prefix)
     # Value metering (migration 067): sessions, memory origins and reuse.
     # Every route is bound to one tenant.
     app.include_router(value_router, prefix=prefix)
@@ -437,6 +467,9 @@ def create_app() -> FastAPI:
     # Handoff batons (migration 076): which agents a baton is waiting on.
     # Every route is bound to one tenant.
     app.include_router(batons_router, prefix=prefix)
+    # Saved field layouts (migration 078): fit claims, models and positions.
+    # Every route is bound to one tenant.
+    app.include_router(projections_router, prefix=prefix)
 
     return app
 

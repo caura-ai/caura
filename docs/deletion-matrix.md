@@ -37,6 +37,7 @@ the token. It may remain only where this table says **Kept** for that step.
 | `memory_origins` | The session a memory was written in (ids) | **No text** | **Cleared** with the memory | **Deleted** |
 | `memory_reuse` | Which session read which memory (ids) | **No text** | **Cleared** with the memory | **Deleted** |
 | `memory_exposure` | Which agents read which memory, how often and when (ids and counts) | **No text** | **Cleared** with the memory | **Deleted** |
+| `memory_projections` | Where each memory sits on the field layout (ids and coordinates) | **No text** | **Cleared** with the memory | **Deleted** |
 | `memory_correction` | Corrections of a memory: who made each and when, and for a content edit or a conflict review the text before and after, up to 280 characters each. A conflict review's record also quotes the other memory of the pair | **Kept**. A recall notice of the correction is still owed, but shows none of the text once the memory it quotes is deleted. The delete adds a record of its own, with only the old and new status | **Cleared** with the corrected memory. A conflict review's quote of the other memory stays until the corrected memory is purged | **Deleted** |
 | `memory_correction_recipient` | Which agents a correction is for, and whether each was told (ids and delivery states) | **No text** | **Cleared** with its correction | **Deleted** |
 | `baton_recipient` | Which agents a handoff baton waits on, with the baton's goal as its sender wrote it (up to 2,000 characters) and each receiver's state. A goal quotes no memory | **No text** | **No text** | **Deleted** |
@@ -48,6 +49,7 @@ the token. It may remain only where this table says **Kept** for that step.
 | `documents`, `interview_jobs` collection | The masked session events the interviewer turns into memories (off by default) | **No text** | **No text**. Finished jobs are deleted 14 days after they finish | **Deleted** |
 | `documents`, any other collection | Documents agents write themselves | **No text** | **No text** | **Deleted** |
 | `keystone_versions` | Every version of the tenant's keystone documents | **No text** | **No text** | **Deleted** |
+| `keystone_fetches` | Install, credential and recipient ids, rule-set hashes and first-fetch timestamps; no rule text. Read evidence expires after 90 days; physical cleanup is scheduled separately | **No text** | **No text** | **Deleted** |
 | `analysis_reports` | Crystallizer reports: counts, issue codes and memory ids | **No text** | **No text** | **Deleted** |
 | `dedup_reviews` | Pairs of statements held for a duplicate review, verbatim. Nothing in this repository writes the table today | **No text** | **No text** | **Deleted** |
 | `idempotency_responses` | The replayable response to a write sent with an `Idempotency-Key`, which can include the memory's content | **Kept** until it expires, 24 hours after the write by default | **Cleared** once expired | **Deleted** |
@@ -59,10 +61,14 @@ the token. It may remain only where this table says **Kept** for that step.
 | `forge_rejected_fingerprints` | Skill clusters a reviewer rejected, with the reason | **No text** | **No text** | **Deleted** |
 | `agents` | Registered agents and their profiles | **No text** | **No text** | **Deleted** |
 | `agent_tombstones` | The ids of agents deleted from the tenant, and when | **No text** | **No text** | **Deleted** |
+| `projection_models` | The tenant's fitted field layout: numbers derived from its embeddings, no text | **No text** | **No text** | **Deleted** |
 | `fleet_nodes` | Plugin nodes and what they report about themselves | **No text** | **No text** | **Deleted** |
 | `fleet_commands` | Commands sent to plugin nodes, and their results | **No text** | **No text** | **Deleted** |
 | `capability_usage` | Counts of which capabilities were used | **No text** | **No text** | **Deleted** |
 | `tenant_usage_counters` | Usage counts | **No text** | **No text** | **Deleted** |
+| `background_model_budgets` | Background attempt counts, one rolling window per tenant | **No text** | **No text** | **Deleted** |
+| `background_model_reservations` | Recent admitted or cancelled attempt ids, no content | **No text** | **No text** | **Deleted** |
+| `background_model_work` | Deferred or parked memory ids, operation kinds and fixed terminal reasons; workers re-read live content | **No text** | **No text** | **Deleted** |
 | `llm_usage_minutes` | Model token counts per minute | **No text** | **No text** | **Deleted** |
 | `value_usage_minutes` | Value metering counts per minute | **No text** | **No text** | **Deleted** |
 | `organization_settings` | The organization's settings | **No text** | **No text** | **Deleted** |

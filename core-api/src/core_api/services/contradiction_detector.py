@@ -25,6 +25,9 @@ from datetime import datetime
 from typing import Any, NamedTuple
 from uuid import UUID
 
+import httpx
+
+from common.background_work import BackgroundWorkDeferred
 from common.constants import predicate_cluster
 from common.llm.untrusted import UNTRUSTED_DATA_RULE, data_block, quote_untrusted
 from common.provider_names import ProviderName
@@ -33,8 +36,14 @@ from core_api.cache import cache_delete_if, cache_set_nx
 from core_api.clients.storage_client import get_storage_client
 from core_api.config import settings
 from core_api.constants import CONTRADICTED_STATUSES, SINGLE_VALUE_PREDICATES
-from core_api.providers._retry import call_with_fallback, deliberate_fake_provider
+from core_api.providers._retry import (
+    call_with_fallback,
+    deliberate_fake_provider,
+    require_background_admission,
+)
 from core_api.schemas import ContradictionInfo
+from core_api.services.background_admission import FairGate, Permit
+from core_api.services.background_retry import defer_work
 from core_api.services.source_trust import author_trust, row_trust
 from core_api.services.subject_preflight import _subjects_differ_with_certainty
 from core_api.services.task_tracker import record_task_failure
@@ -143,6 +152,30 @@ def _parse_dt(value) -> datetime | None:
         return None
 
 
+def _same_source_snapshot(a: dict, b: dict) -> bool:
+    """An imported document's chunks are evidence from one point in time."""
+    source = a.get("source_uri")
+    if not source or source != b.get("source_uri"):
+        return False
+    a_metadata = a.get("metadata_") or a.get("metadata") or {}
+    b_metadata = b.get("metadata_") or b.get("metadata") or {}
+    document = a_metadata.get("doc_id")
+    captured_at = _parse_dt(a_metadata.get("doc_timestamp"))
+    a_chunk = a_metadata.get("chunk")
+    b_chunk = b_metadata.get("chunk")
+    return (
+        bool(document)
+        and document == b_metadata.get("doc_id")
+        and captured_at is not None
+        and captured_at == _parse_dt(b_metadata.get("doc_timestamp"))
+        and not a_metadata.get("parent_memory_id")
+        and not b_metadata.get("parent_memory_id")
+        and type(a_chunk) is int
+        and type(b_chunk) is int
+        and a_chunk != b_chunk
+    )
+
+
 def _pick_older(a: dict, b: dict) -> dict:
     """Return whichever of ``a`` or ``b`` was created first.
 
@@ -207,9 +240,13 @@ def verdict_applied(record: dict) -> bool:
 
     A dispute (``effect_applied`` false) demoted nothing and wired no edge, so it
     holds no row demoted, and a dismissal or a retraction has nothing to undo.
-    Records written before the field existed were all applied.
+    Resolved rows with a recorded reviewer effect use that committed effect;
+    the detector snapshot remains intact. Legacy rows retain their old meaning.
     """
-    return (record.get("metadata_") or {}).get("effect_applied") is not False
+    metadata = record.get("metadata_") or {}
+    if record.get("review_status") == "resolved" and type(metadata.get("review_effect_applied")) is bool:
+        return metadata["review_effect_applied"]
+    return metadata.get("effect_applied") is not False
 
 
 async def revert_unheld_loser(sc, tenant_id: str, loser: dict, *, ignore: Callable[[dict], bool]) -> bool:
@@ -361,14 +398,20 @@ async def _record_conflicts(
 ) -> None:
     """Write the ``memory_conflicts`` records a detection loop owes, after its flush.
 
-    A55 1d records every confirmed pair when ``contradiction_write_conflict_record``
-    is on (off by default). An unlinked loser (M-34) is recorded whatever the flag:
-    its record is all that still names the memory that replaced it. ``unlinked`` is
-    drawn from ``pairs``, so no pair is written twice. A dispute (``_outranked``) is
-    recorded whatever the flag too: nothing else shows it, and the review queue is
-    where it is settled. ``by_author`` puts both authors' trust on each record.
+    A55 1d records every confirmed pair when the tenant's
+    ``conflict_records_enabled`` is on: its ``write.conflict_records_enabled``,
+    or the deployment's ``contradiction_write_conflict_record`` (off by default)
+    where it set none or no config was passed. An unlinked loser (M-34) is
+    recorded whatever the flag: its record is all that still names the memory
+    that replaced it. ``unlinked`` is drawn from ``pairs``, so no pair is written
+    twice. A dispute (``_outranked``) is recorded whatever the flag too: nothing
+    else shows it, and the review queue is where it is settled. ``by_author``
+    puts both authors' trust on each record.
     """
-    to_record = pairs if settings.contradiction_write_conflict_record else unlinked
+    record_all = getattr(tenant_config, "conflict_records_enabled", None)
+    if not isinstance(record_all, bool):
+        record_all = settings.contradiction_write_conflict_record
+    to_record = pairs if record_all else unlinked
     if not to_record and not disputed:
         return
     # Not a top-level import: the resolver's relationship module imports this one.
@@ -387,69 +430,54 @@ async def _record_conflicts(
             )
 
 
-# ---------------------------------------------------------------------------
-# A19 — process-wide admission gate for detection passes.
-# ---------------------------------------------------------------------------
-
-# Every trigger site schedules detection with ``track_task`` (a bare
-# ``asyncio.create_task``), so the per-tenant bulkheads bound how fast writes
-# are ADMITTED while nothing bounds how many detections then RUN at once: the
-# tasks outlive the requests that spawned them, and 8 concurrent 100-item
-# bulks leave ~1,600 detection coroutines racing the moment they commit. Each
-# pass holds up to ``_ENTITY_CTX_FANOUT_LIMIT`` (8) connections of the SAME
-# 200-connection / 5s-pool-budget storage pool the foreground request path
-# uses, plus one LLM judge call for seconds — a big enough burst surfaces as
-# foreground PoolTimeouts (the 2026-06-16 incident shape) and judge abstains
-# (#821), i.e. silently dropped detections. This gate turns that collapse
-# into bounded concurrency + FIFO queueing.
-#
-# Queue, never shed: detection is post-commit background work with no caller
-# waiting on it, and a shed pass is a contradiction nobody ever looks for.
-# Waiting coroutines cost ~KBs; the resources the cap protects (storage pool,
-# provider quota, event loop) are what actually collapse. ONE shared gate for
-# every entry point — mirroring ``interview_service.synthesis_sem`` — because
-# two independent Semaphore(N)s would allow 2N whenever Path A bursts overlap
-# Path C bursts, exactly the stampede the cap exists to prevent. Global
-# rather than per-tenant (unlike ``per_tenant_concurrency``) because the
-# protected resources are process-global; a hot tenant delaying another
-# tenant's BACKGROUND detection is acceptable in a way that pool exhaustion
-# for everyone is not.
-#
-# The semaphore is cached per running loop rather than created at import:
-# asyncio primitives bind to the first loop that awaits them, and the test
-# suite runs one loop per test — a module-level instance would poison every
-# later test with "bound to a different event loop" (same reason
-# ``_bounded_gather`` builds a fresh semaphore per call). Production has one
-# loop per process, so the cached instance is process-wide there.
-_DETECTION_GATE: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+# One bounded fair gate for both detection paths, cached per event loop.
+_DETECTION_GATE: tuple[asyncio.AbstractEventLoop, FairGate] | None = None
 
 
-def _detection_gate() -> asyncio.Semaphore:
+def _detection_gate() -> FairGate:
     global _DETECTION_GATE
     loop = asyncio.get_running_loop()
     if _DETECTION_GATE is None or _DETECTION_GATE[0] is not loop:
-        _DETECTION_GATE = (loop, asyncio.Semaphore(settings.contradiction_detection_concurrency))
+        _DETECTION_GATE = (
+            loop,
+            FairGate(
+                settings.contradiction_detection_concurrency,
+                settings.contradiction_detection_per_tenant_concurrency,
+                settings.contradiction_detection_tenant_backlog,
+                settings.contradiction_detection_global_backlog,
+            ),
+        )
     return _DETECTION_GATE[1]
 
 
-async def _acquire_detection_slot() -> tuple[asyncio.Semaphore, int]:
-    """Take one detection slot, returning ``(gate, queued_ms)``.
-
-    ``queued_ms`` is surfaced in the ``path_a/c_completed`` lines so gate
-    pressure is quantifiable from production logs alone (detection-proper
-    time = ``elapsed_ms - queued_ms``); the pre-acquire DEBUG mirrors
-    ``per_tenant_storage_slot``'s saturation log. Split from the entry
-    points so both share one queue and one instrumentation story.
-    """
-    gate = _detection_gate()
-    if gate.locked():
-        logger.debug(
-            "contradiction-detection gate saturated; queuing",
-            extra={"cap": settings.contradiction_detection_concurrency},
-        )
+async def _acquire_detection_slot(tenant_id: str) -> tuple[Permit, int]:
     t0 = time.monotonic()
-    await gate.acquire()
-    return gate, round((time.monotonic() - t0) * 1000)
+    permit = await _detection_gate().acquire(tenant_id)
+    return permit, round((time.monotonic() - t0) * 1000)
+
+
+async def _require_judge_admission(tenant_id: str) -> None:
+    """Defer the run before its storage reads when the judge would get no model slot.
+
+    Both detectors query for candidates before the judge, and a judge refused by
+    the tenant's background budget (#2418) defers the whole run, whose replay
+    queries again. Checked first, a run the budget cannot serve costs one check.
+    Before this, a single memory's entity-overlap query ran 301 times in 48
+    hours on the read pool. A judge that makes no model call (``fake``,
+    ``none``) needs no slot and is not checked. See
+    ``require_background_admission`` for what the check can and cannot promise.
+    """
+    from core_api.services.organization_settings import resolve_config
+
+    try:
+        provider = _judge_provider(await resolve_config(tenant_id))
+    except Exception:
+        # Unknown judge: check anyway. The check fails open, so this costs at
+        # most one round trip.
+        provider = None
+    if provider in (ProviderName.FAKE, ProviderName.NONE):
+        return
+    await require_background_admission()
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +597,7 @@ async def _rdf_conflict_pass(
             visibility=new_memory.get("visibility", "scope_team"),
             agent_id=new_memory.get("agent_id"),
         )
+        rdf_conflicts = [row for row in rdf_conflicts if not _same_source_snapshot(new_memory, row)]
         # Each author's trust, for the gate below: one read per author.
         if rdf_conflicts:
             by_author = await _trust_by_author(sc, tenant_id, new_memory, rdf_conflicts)
@@ -849,6 +878,7 @@ async def _detection_disabled_for_tenant(tenant_id: str, memory_id, path: str) -
     tenant="tenant_id",
     fleet="fleet_id",
     agent=lambda a: (a.get("new_memory") or {}).get("agent_id"),
+    background=True,
 )
 async def detect_contradictions_async(
     memory_id: UUID,
@@ -893,6 +923,7 @@ async def detect_contradictions_async(
     lock_token = ""
     failure: Exception | None = None
     failure_tb = ""
+    deferred: BackgroundWorkDeferred | None = None
     # A19 — admission gate BEFORE any storage or Redis traffic, so a queued
     # pass consumes nothing but a waiting coroutine. Acquired before the
     # idempotency lock on purpose: the lock's 1h TTL must clock detection,
@@ -901,10 +932,17 @@ async def detect_contradictions_async(
     # Acquire sits OUTSIDE the try so a cancellation mid-wait (shutdown's
     # ``cancel_all_tasks``) cannot reach a ``release()`` for a slot that was
     # never taken.
-    _gate, queued_ms = await _acquire_detection_slot()
+    try:
+        _gate, queued_ms = await _acquire_detection_slot(tenant_id)
+    except BackgroundWorkDeferred as exc:
+        await defer_work(get_storage_client(), tenant_id, memory_id, "contradiction_content", exc)
+        return
     abstentions = _JudgeAbstentions()
     abstentions_token = _judge_abstentions.set(abstentions)
     try:
+        # Before any storage read: a run the judge's budget cannot serve
+        # defers here rather than after its candidate search.
+        await _require_judge_admission(tenant_id)
         if new_memory is None:
             sc = get_storage_client()
             # ``read=False``: the row was committed moments ago and the read
@@ -988,6 +1026,8 @@ async def detect_contradictions_async(
             },
         )
 
+    except BackgroundWorkDeferred as exc:
+        deferred = exc
     except Exception as exc:
         logger.exception("Async contradiction detection failed for memory %s", memory_id)
         failure, failure_tb = exc, traceback.format_exc()
@@ -1021,6 +1061,8 @@ async def detect_contradictions_async(
             queued_ms,
             tenant_id,
         )
+    if deferred is not None:
+        await defer_work(get_storage_client(), tenant_id, memory_id, "contradiction_content", deferred)
     if failure is not None:
         await _record_detection_lost(memory_id, tenant_id, "content", failure, failure_tb)
 
@@ -1142,6 +1184,8 @@ async def _detect(
                 "agent_id": new_memory.get("agent_id"),
             }
         )
+        # Ingest order within a snapshot does not establish a newer version.
+        candidates = [row for row in candidates if not _same_source_snapshot(new_memory, row)]
         # CAURA-132 diag — Path A semantic invocation + candidate count.
         # Symmetric to PATH_C_DETECTION entry log; lets us tell apart
         # "Path A ran but found no semantic candidates" from "Path A
@@ -1347,6 +1391,9 @@ Follow these steps in order:
 
 1. Extract subject_a: the entity Statement A is primarily about
    (person, company, project, product, etc.). Use a short noun phrase.
+   The subject is what the claim is about, not the person or agent who
+   recorded, changed or confirmed it ("Nera Sol changed the gateway's
+   region to X" is about the gateway's region).
 2. Extract subject_b: the entity Statement B is primarily about.
 3. Decide same_subject. Set true ONLY when subject_a and subject_b refer
    to the SAME real-world entity. Treat these as same_subject=true:
@@ -1494,6 +1541,18 @@ statements' CLAIMS about those entities are mutually exclusive.
     prefixes) are additional context about that ONE subject, NOT
     evidence of different subjects.
 
+    The same entity is NOT yet a contradiction. One entity has many
+    slots, and two statements conflict only when they give different
+    values for the SAME slot. A slot is an attribute together with what
+    its value applies to: the part, variant, environment, region,
+    audience, category or period of the entity that the claim is about.
+    "The dashboard for the north region refreshes at 08:00" and "the
+    dashboard for the south region refreshes at 09:00" share an entity
+    and fill two slots; so do "draft A is due on the 4th" / "draft B is
+    due on the 18th", "retries after network failures: 4" / "retries
+    after checksum failures: 2", and "the primary contact is X" / "the
+    backup contact is Y". Step 4 asks you to name both slots.
+
   * If the two RESOLVED-ENTITIES blocks have a subject-role entity with
     DIFFERENT ``entity_id`` values, the subjects are different entity
     rows. same_subject MUST be false, regardless of surface name
@@ -1546,7 +1605,25 @@ Follow these steps in order:
          -> same_subject=false. Two distinct resolved entities that
          happen to share a canonical name; this is the
          ``same_name_distinct_subject`` non-conflict reason.
-4. Decide non_conflict_reason. Even when same_subject is true, certain
+4. Name slot_a and slot_b: for each statement, the attribute it gives a
+   value for, with what that value applies to (part, variant,
+   environment, region, audience, category, or a named period such as
+   "the 2026 edition" or "on weekends"). Leave the value itself out of
+   the slot name, and leave out the moment a value takes effect: "since
+   July", "from 1 October", "now", "starting next week" and "no longer"
+   are how an update is worded, not a different slot. Decide same_slot
+   by comparing the two slot NAMES, never the values: "the reminder goes
+   out on the 3rd" / "the reminder now goes out on the 5th" is ONE slot
+   (send day) with two values, so same_slot=true and the statements
+   contradict; "the reminder for staff goes out on the 3rd" / "the
+   reminder for contractors goes out on the 5th" is TWO slots, so
+   same_slot=false. same_slot is true when both statements give a value
+   for the same attribute of the same part of the subject. When same_slot is false the two
+   claims both hold: non_conflict_reason is "scope_mismatch" (the same
+   attribute of different parts, variants or periods) or
+   "list_valued_predicate" (different attributes, or one more value of
+   an attribute that holds several).
+5. Decide non_conflict_reason. Even when same_subject is true, certain
    shapes describe two claims that BOTH hold and so are NOT a
    contradiction. Pick at most one value; pick "none" when the two
    statements really do assert mutually exclusive states.
@@ -1573,8 +1650,9 @@ Follow these steps in order:
        with different tense / aspect / synonyms.
      - "none": none of the above; the two statements assert mutually
        exclusive states about the same subject at the same time frame.
-5. Decide contradicts:
+6. Decide contradicts:
    - If same_subject is false, contradicts MUST be false.
+   - If same_slot is false, contradicts MUST be false.
    - If non_conflict_reason is not "none", contradicts MUST be false.
    - Otherwise contradicts is true only when the two statements assert
      mutually exclusive states about that subject in the same time
@@ -1585,6 +1663,9 @@ Reply with ONLY a JSON object, no prose, no markdown fences:
 {{"subject_a": "<canonical name from RESOLVED ENTITIES for A>",
   "subject_b": "<canonical name from RESOLVED ENTITIES for B>",
   "same_subject": true/false,
+  "slot_a": "<attribute of A, with what it applies to>",
+  "slot_b": "<attribute of B, with what it applies to>",
+  "same_slot": true/false,
   "non_conflict_reason": "none|temporal_supersession|list_valued_predicate|refinement|scope_mismatch|same_name_distinct_subject|conditional_unrealized|event_restatement",
   "contradicts": true/false,
   "reason": "one short phrase referencing the resolved subjects and the conflict (or its absence)"}}
@@ -1867,47 +1948,231 @@ NEW statement:
 Candidate statements (judge each, by index):
 {candidates_block}
 
-For EACH candidate index decide, applying the rules in order:
-1. same_subject (bool): true ONLY when the candidate and the NEW statement refer
-   to the SAME real-world entity (exact name / known alias / role+name in
-   context / unambiguously resolved pronoun). false for two people sharing a
-   name, different companies/products/projects/teams, or any uncertainty.
-2. non_conflict_reason (exactly one): "none"; "temporal_supersession"
-   (BOTH statements are records of PAST events that stay true as history —
-   "hired in 2020" / "promoted in 2023"; NOT for current-state claims where
-   the newer statement changes the state, e.g. "lives in X" vs "lives in Y"
-   or "runs at 01:00" vs "runs at 03:00" — a state change is an update and
-   updates ARE contradictions, reason "none");
-   "list_valued_predicate" (a multi-valued predicate or two different attributes
-   that both hold); "refinement" (one is a more specific version of the other);
-   "scope_mismatch" (same subject under different implicit qualifiers — time
-   window / whole vs part / context; both hold); "same_name_distinct_subject"
-   (same surface name, plausibly different instances); "conditional_unrealized"
-   (one is hypothetical/irrealis); "event_restatement" (same event restated).
-3. contradicts (bool): true ONLY when same_subject is true AND
-   non_conflict_reason is "none" AND the two assert mutually exclusive states in
-   the same time frame. Updates / corrections about the same subject ARE
-   contradictions ("X lives in Tel Aviv" vs "X lives in Haifa").
+For EACH candidate index answer four questions, in this order:
+A. SAME THING? Do the candidate and the NEW statement describe the same
+   real-world thing? Yes for the same named entity (exact name, known alias
+   or abbreviation, role+name in context, unambiguously resolved pronoun),
+   and for a descriptive phrase and its abbreviation or paraphrase ("the
+   applicant tracking system used by recruiting" and "recruiting's ATS").
+   No when the two name different parts, variants, environments, regions,
+   audiences, time windows or categories of one thing ("the web pipeline" /
+   "the mobile pipeline"; "in staging" / "in production"; "draft A" /
+   "draft B"; "on weekdays" / "on weekends"; "billing contact" / "technical
+   contact"), for two people sharing a name, for different
+   companies/products/projects/teams, and under real uncertainty. No as
+   well when either statement is conditional or hypothetical ("if ...",
+   "would", "could", "might"): it describes a possibility, not the thing as
+   it is.
+   The subject is what a statement is about, not the person or agent who
+   recorded, changed or confirmed it.
+B. SAME SLOT? Do both give a value for the same single-valued attribute of
+   that thing (its owner, provider, tool, location, schedule, limit, duration,
+   version, status, or whether something is allowed)? A slot includes what
+   its value applies to: "the price of the basic plan" and "the price of
+   the premium plan" are two slots, as are "the timeout for uploads" and
+   "the timeout for downloads", "the owner" and "the deputy owner", "this
+   year's budget" and "last year's budget", a goal and a measured result.
+   No for two different attributes (where logs are stored / how long they
+   are kept), and for an attribute that naturally holds several values at
+   once: languages spoken or supported, managers in a matrix organisation,
+   parallel projects, a further item ("also", "in addition", "a second ...").
+C. DIFFERENT VALUE? Is the NEW statement's value different from the
+   candidate's: another value, or a negation ("no longer", "not ... anymore")?
+   Wording such as "now", "moved from X to Y", "changed", "switched", "raised
+   to", "extended to", "instead of" marks an update, and an update of the
+   same slot IS a contradiction.
+   No when the NEW statement adds to the candidate's value without replacing
+   it: the cause of what the candidate reports, an exception to it, a further
+   detail, or the history of how the candidate's value came about ("was cut
+   from 60 to 10 minutes" agrees with "is 10 minutes").
+D. CAN BOTH HOLD? Name the reason both statements can be true at once, or
+   "none" when the NEW value replaces the candidate's:
+   - "list_valued_predicate": the attribute naturally holds several values
+     at once (languages spoken or supported, managers in a matrix
+     organisation, parallel projects, a further item);
+   - "refinement": one value is a more specific version of the other ("Q3" /
+     "September 15"; "Europe" / "Munich");
+   - "scope_mismatch": the same subject under different implicit qualifiers
+     (whole / part, weekdays / weekends, separate past periods such as "from
+     2010 to 2014" / "from 2015 to 2018");
+   - "same_name_distinct_subject": the same surface name for plausibly
+     different instances (two runs of "the nightly build", two people called
+     "John" with nothing to tell them apart);
+   - "conditional_unrealized": either statement is conditional or
+     hypothetical ("if", "would", "could", "might");
+   - "event_restatement": the same event or value restated in another tense,
+     unit or synonym ("is acquiring" / "acquired", "was hired" / "joined");
+   - "temporal_supersession": BOTH statements are records of past events that
+     stay true as history ("hired in 2020" / "promoted in 2023"). NOT for a
+     current state the NEW statement changes ("status: planned" / "status:
+     shipped", "runs at 01:00" / "runs at 03:00"): that is an update, reason
+     "none".
+A candidate contradicts the NEW statement exactly when A, B and C are all yes
+and D is "none".
 
-Reply with ONLY a JSON object, no prose, no markdown fences, with exactly two
-keys. EVERY candidate index from 0 to N-1 must appear in exactly one of them:
-- "clean": array of every candidate index (integers) where contradicts is false.
-- "hits": object mapping each contradicting candidate index (as a STRING) to
-  its judgment with the three fields above.
-{{"clean": [1, 2, 4], "hits": {{"0": {{"same_subject": true, "non_conflict_reason": "none", "contradicts": true}}, "3": {{"same_subject": true, "non_conflict_reason": "none", "contradicts": true}}}}}}
-Calibration: in most batches FEW OR NO candidates contradict — an empty "hits"
-is the normal answer, not a failure to find something. Apply the three rules to
-every candidate independently, exactly as if you were judging that one pair on
-its own. A candidate goes in "hits" ONLY when all three rules pass decisively;
-uncertainty, partial overlap, related-but-compatible claims, or any applicable
-non_conflict_reason put it in "clean". Never add a hit because a batch "should"
-contain one. If NO candidate contradicts, "hits" is {{}} and "clean" lists every
-index.
+Reply with ONLY a JSON object, no prose, no markdown fences, with exactly one
+key, "checks": an object mapping EVERY candidate index from 0 to N-1 (as a
+STRING) to one of two values:
+- the string "-" when the candidate is plainly about something else;
+- otherwise an object with these keys, in this order:
+  "things": the candidate's thing, then the NEW statement's thing, as short
+     noun phrases, each with EVERY qualifier it carries (environment, region,
+     variant, audience, category, period), as "<candidate's> / <NEW's>";
+  "same_thing": your answer to A (true/false). false whenever the two things
+     differ in any qualifier;
+  "slots": the attribute each statement gives a value for, with what that
+     value applies to, as "<candidate's> / <NEW's>";
+  "one_value_only": true when the thing can have only ONE value in this slot
+     at a time (one owner, one address, one schedule, one limit); false when
+     it can have several (languages, skills, supported platforms, members,
+     features, managers in a matrix);
+  "same_slot": your answer to B. false when same_thing is false, whenever
+     the two slots differ in what they apply to, and when one_value_only is
+     false;
+  "different_value": your answer to C. false when same_slot is false;
+  "non_conflict_reason": your answer to D, one of the names above;
+  "change": "<candidate's value> -> <NEW statement's value>", each in the
+     words its own statement uses, or "" when nothing is replaced.
+Shape, for a batch where candidate <i> is an update and <k> a look-alike:
+{{"checks": {{"<i>": {{"things": "<thing> / <same thing>", "same_thing": true, "slots": "<attribute> / <same attribute>", "one_value_only": true, "same_slot": true, "different_value": true, "non_conflict_reason": "none", "change": "<old value> -> <new value>"}}, "<j>": "-", "<k>": {{"things": "<thing, qualifier 1> / <thing, qualifier 2>", "same_thing": false, "slots": "", "one_value_only": false, "same_slot": false, "different_value": false, "non_conflict_reason": "none", "change": ""}}}}}}
+Calibration: judge every candidate on its own, exactly as if it were the only
+one. Most candidates are merely related and fail a question, so a batch with
+no contradiction is common and is not a failure to find something; never
+pass a candidate because a batch "should" contain one. But a candidate that
+passes every question must be reported as such: a stale value left unmarked is as
+wrong as a true fact marked.
 """
 )
 
 
-def _expand_sparse_batch(obj: object, n: int) -> list[dict]:
+_VALUE_WORD = re.compile(r"[a-z0-9]+")
+_VALUE_NUMBER = re.compile(r"\d+")
+# Words that carry no value of their own, so "the rate limit" and "rate limit"
+# compare equal.
+_VALUE_FILLER = frozenset(
+    "a an and are as at be by for from in is it its of on or per the to was were with".split()  # noqa: SIM905
+)
+# Words whose arrival or removal is itself the change ("allowed" -> "not
+# allowed"), so a value that only adds one still differs.
+_VALUE_NEGATIONS = frozenset({"not", "no", "never", "none", "nor", "cannot", "without", "off", "disabled"})
+
+
+def _value_words(text: str) -> set[str]:
+    return {w for w in _VALUE_WORD.findall(text.lower()) if w not in _VALUE_FILLER}
+
+
+def _value_numbers(text: str) -> set[int]:
+    return {int(n) for n in _VALUE_NUMBER.findall(text)}
+
+
+def _value_stems(words: set[str]) -> set[str]:
+    # A five-letter prefix matches "retries" to "retried" and "acquired" to
+    # "acquiring", so a word in another tense or number counts as the same.
+    return {w[:5] for w in words}
+
+
+def _shares_a_word(value: set[str], text: str) -> bool:
+    return bool(_value_stems(value) & _value_stems(_value_words(text)))
+
+
+def _same_value(old: str, new: str) -> bool:
+    """True when one value only restates or narrows the other: the same
+    numbers in the same order, and one's words (in any tense) all within the
+    other's, as "Postgres" / "Postgres table" or "acquired last March" / "is
+    acquiring". A negation added or dropped ("allowed" / "not allowed") is a
+    change, and so are other numbers ("v1" / "v1.1")."""
+    if _VALUE_NUMBER.findall(old) != _VALUE_NUMBER.findall(new):
+        return False
+    old_words, new_words = _value_words(old), _value_words(new)
+    if (old_words ^ new_words) & _VALUE_NEGATIONS:
+        return False
+    old_stems, new_stems = _value_stems(old_words), _value_stems(new_words)
+    return old_stems <= new_stems or new_stems <= old_stems
+
+
+def _change_problems(change: str, new_text: str | None, candidate_text: str | None) -> list[str]:
+    """What is wrong with a checks entry's ``change`` ("<candidate's value> ->
+    <NEW statement's value>"), or [] when nothing is.
+
+    It must name both values, split by one arrow ("->" or "→"); they must
+    differ (``_same_value``); and each must come from its own statement: every
+    number in it appears in that statement, and it shares a word with it.
+
+    Replayed on staging's judge (Vertex gemini-3.1-flash-lite, 2026-11-25),
+    every reply that passed a real update gave its change this way (36 of 36),
+    while passed look-alikes gave "60 minutes -> 10 minutes" for a candidate
+    that says "10 minutes" (the 60 is the NEW statement's history, "was cut
+    from 60 to 10 minutes"), "absent -> present" for statements that use
+    neither word, "Postgres -> Postgres table", "acquired last March -> is
+    acquiring", and "silent timeout / emits export_duration_seconds" with no
+    arrow.
+    """
+    if not change.strip():
+        return ["change is empty"]
+    parts = change.replace("→", "->").split("->")
+    if len(parts) != 2:
+        return ["change doesn't give the two values as '<candidate's> -> <NEW's>'"]
+    if _same_value(parts[0], parts[1]):
+        return ["change keeps the candidate's value"]
+    problems: list[str] = []
+    for whose, value, text in (
+        ("candidate's", parts[0], candidate_text),
+        ("NEW statement's", parts[1], new_text),
+    ):
+        if text is None:
+            continue
+        if not _value_numbers(value) <= _value_numbers(text):
+            problems.append(f"the {whose} value has a number its statement lacks")
+        elif not _shares_a_word(_value_words(value), text):
+            problems.append(f"the {whose} value shares no word with its statement")
+    return problems
+
+
+def _checks_entry_unsupported(
+    entry: dict,
+    index: int,
+    new_text: str | None = None,
+    candidate_text: str | None = None,
+) -> bool:
+    """True when a checks entry's own fields don't support its three yes
+    answers, so they can't be trusted.
+
+    The prompt makes ``same_slot`` false "when one_value_only is false", and
+    ``change`` "" "when nothing is replaced"; it asks for each value of
+    ``change`` in its own statement's words. A reply that says the slot holds
+    several values, that names no change, or whose change isn't one between
+    the two statements (``_change_problems``) is as incoherent as the replies
+    Gate 1 and Gate 2 overrule. ``new_text`` and ``candidate_text`` are the
+    statements as the judge saw them; without them the values aren't checked
+    against the statements.
+
+    A key that is absent is no evidence either way, so only a stated opposite
+    fires: a provider answering without these keys is judged as before.
+    """
+    problems: list[str] = []
+    if "one_value_only" in entry and entry["one_value_only"] is not True:
+        problems.append("one_value_only is false")
+    change = entry.get("change")
+    if isinstance(change, str):
+        problems.extend(_change_problems(change, new_text, candidate_text))
+    if problems:
+        # WARNING, like the two gates: the model broke its own contract.
+        logger.warning(
+            "Contradiction batch judge answered yes to every check for candidate %d,"
+            " but %s; not a contradiction",
+            index,
+            "; ".join(problems),
+        )
+    return bool(problems)
+
+
+def _expand_sparse_batch(
+    obj: object,
+    n: int,
+    *,
+    new_text: str | None = None,
+    candidate_texts: Sequence[str] | None = None,
+) -> list[dict]:
     """Expand a batch judge reply into one raw judgment dict per candidate,
     aligned to input order (E4).
 
@@ -1925,9 +2190,48 @@ def _expand_sparse_batch(obj: object, n: int) -> list[dict]:
     Detection order matters: ``clean``/``hits`` keys mark the sparse shape;
     otherwise top-level index keys are read densely; anything else expands to
     the safe default for every candidate.
+
+    ``new_text`` and ``candidate_texts`` (aligned to the candidates) are the
+    statements as the judge saw them, so a "checks" entry's ``change`` can be
+    held to them (``_checks_entry_unsupported``).
     """
     if not isinstance(obj, dict):
         return [{"contradicts": False} for _ in range(n)]
+
+    checks = obj.get("checks")
+    if isinstance(checks, dict):
+        # The current contract: one entry per candidate, each verdict stated
+        # once. A candidate contradicts only when all three answers are the
+        # literal ``True``; "-" (about something else), a missing index and any
+        # malformed entry expand to the safe default.
+        out = []
+        for i in range(n):
+            entry = checks.get(str(i))
+            if entry is None:
+                entry = checks.get(i)  # tolerate int keys
+            passed = (
+                isinstance(entry, dict)
+                and all(entry.get(key) is True for key in ("same_thing", "same_slot", "different_value"))
+                and not _checks_entry_unsupported(
+                    entry,
+                    i,
+                    new_text,
+                    candidate_texts[i] if candidate_texts is not None and i < len(candidate_texts) else None,
+                )
+            )
+            # The reason is handed on as written, so ``_judge_contradiction``
+            # applies the same veto set (and the same A63 exception) as it does
+            # to a single-pair reply.
+            out.append(
+                {
+                    "same_subject": True,
+                    "non_conflict_reason": entry.get("non_conflict_reason", "none"),
+                    "contradicts": True,
+                }
+                if passed
+                else {"contradicts": False}
+            )
+        return out
 
     if "hits" in obj or "clean" in obj:
         hits_raw = obj.get("hits")
@@ -1963,16 +2267,15 @@ async def _llm_contradiction_check_batch(
     so the safety gates are identical to the per-candidate path. E4: the reply
     is sparse — see ``_expand_sparse_batch``."""
     provider_name = _judge_provider(tenant_config)
-    candidates_block = data_block(
-        "\n".join(f"[{i}] {quote_untrusted(c.get('content', '')[:500])}" for i, c in enumerate(candidates))
-    )
+    texts = [c.get("content", "")[:500] for c in candidates]
+    candidates_block = data_block("\n".join(f"[{i}] {quote_untrusted(t)}" for i, t in enumerate(texts)))
     prompt = BATCH_CONTRADICTION_PROMPT.format(
         new_content=data_block(new_content[:500]), candidates_block=candidates_block
     )
 
     async def _do_check(llm) -> list[dict]:
         raw = await llm.complete_json(prompt, **_judge_effort_kwargs())
-        return _expand_sparse_batch(raw, len(candidates))
+        return _expand_sparse_batch(raw, len(candidates), new_text=new_content[:500], candidate_texts=texts)
 
     return await call_with_fallback(
         primary_provider_name=provider_name,
@@ -2809,6 +3112,32 @@ def _rdf_pass_would_mark(new_memory: dict, other: dict, *, other_is_loser: bool)
     return other_value is not None and _rdf_object_key(value) != _rdf_object_key(other_value)
 
 
+def _entities_settle_subject(new_entities: list[dict], old_entities: list[dict]) -> bool:
+    """Whether the resolved rows tell the retraction judge if the two subjects
+    are the same thing.
+
+    They do in two cases. Both statements link the SAME subject row: one entity,
+    whatever the wording. Or every subject row is a person: two person rows are
+    two people, which is the same-name case (two "Priya") the entity-aware
+    prompt exists for.
+
+    Otherwise they do not. Extraction files one thing under two rows all the
+    time — a thing and one of its attributes ("support team" / "support
+    hours"), a name and its abbreviation, a possessive, even the same name in
+    another case — so two different non-person rows are not two different
+    things. Measured on the fleet benchmark's 501 pairs (2026-11-15): of the
+    content-route verdicts the entity-aware judge cleared on differing rows,
+    32 were real corrections and 8 were not.
+    """
+    new_subjects = [e for e in new_entities if e.get("role") == "subject"]
+    old_subjects = [e for e in old_entities if e.get("role") == "subject"]
+    if not new_subjects or not old_subjects:
+        return False
+    if {e.get("entity_id") for e in new_subjects} & {e.get("entity_id") for e in old_subjects}:
+        return True
+    return all(e.get("entity_type") == "person" for e in (*new_subjects, *old_subjects))
+
+
 async def _retraction_judge_clears(
     sc, winner: dict, loser: dict, tenant_config, *, tenant_id: str, memory_id, candidate_id
 ) -> float | None:
@@ -2851,6 +3180,8 @@ async def _retraction_judge_clears(
         )
         new_entities = ctx_by_memory.get(winner_id, [])
         old_entities = ctx_by_memory.get(loser_id, [])
+    except BackgroundWorkDeferred:
+        raise
     except Exception as e:
         # CAURA-134 — include exception class name in the log. The
         # default str(e) is empty for ``asyncio.TimeoutError``, which
@@ -2888,9 +3219,25 @@ async def _retraction_judge_clears(
     # and a 10 s cut here cancelled a hanging primary before its retry or the
     # fallback provider could run.
     try:
-        verdict, confidence = await _llm_entity_aware_contradiction_check(
-            new_content, old_content, new_entities, old_entities, tenant_config
-        )
+        if _entities_settle_subject(new_entities, old_entities):
+            verdict, confidence = await _llm_entity_aware_contradiction_check(
+                new_content, old_content, new_entities, old_entities, tenant_config
+            )
+        else:
+            # The rows say nothing about whether the two subjects are one
+            # thing, and the entity-aware prompt would read "different
+            # entity_id" as "different subject" and clear the verdict on that
+            # alone. Judge the two statements themselves instead: the same one
+            # call, with the single-pair prompt.
+            logger.info(
+                "PATH_C_RETRACTION entities_do_not_settle_subject memory=%s candidate=%s "
+                "(judging the statements)",
+                memory_id,
+                candidate_id,
+            )
+            verdict, confidence = await _llm_contradiction_check(new_content, old_content, tenant_config)
+    except BackgroundWorkDeferred:
+        raise
     except Exception as e:
         # CAURA-134 — include the exception class name and use the
         # grep-friendly ``PATH_C_RETRACTION judge_failed`` prefix.
@@ -3002,6 +3349,8 @@ async def _attempt_entity_retraction(
         # scoping, so it would miss the edge owner precisely when it matters.
         try:
             owners = await sc.find_by_supersedes_id(retraction_tenant_id, str(new_memory.get("id")))
+        except BackgroundWorkDeferred:
+            raise
         except Exception:
             logger.warning(
                 "Retraction could not resolve the flipped counterpart for memory %s",
@@ -3145,6 +3494,8 @@ async def _attempt_entity_retraction(
             # longer ours to make.
             expected_supersedes_id=str(candidate.get("id")),
         )
+    except BackgroundWorkDeferred:
+        raise
     except Exception as e:
         # CAS rejection (409) means another writer mutated the chain
         # — the candidate revert above still landed (idempotent), and
@@ -3245,6 +3596,8 @@ async def _retract_unlinked_verdicts(sc, new_memory: dict, tenant_config) -> int
                     loser.get("id"),
                     confidence,
                 )
+    except BackgroundWorkDeferred:
+        raise
     except Exception:
         logger.warning("PATH_C_RETRACTION unlinked_failed memory=%s", new_id, exc_info=True)
     return reverted
@@ -3255,7 +3608,7 @@ async def _retract_unlinked_verdicts(sc, new_memory: dict, tenant_config) -> int
 # ---------------------------------------------------------------------------
 
 
-@scoped("contradiction", tenant="tenant_id", fleet="fleet_id")
+@scoped("contradiction", tenant="tenant_id", fleet="fleet_id", background=True)
 async def detect_contradictions_by_entities_async(
     memory_id: UUID,
     tenant_id: str,
@@ -3292,6 +3645,7 @@ async def detect_contradictions_by_entities_async(
     lock_token = ""
     failure: Exception | None = None
     failure_tb = ""
+    deferred: BackgroundWorkDeferred | None = None
     # A19 — same admission gate as Path A, and deliberately the SAME gate:
     # Path C is the heavier occupant (it runs the entity-context fetch, and
     # on the per-id fallback path that still holds up to
@@ -3301,10 +3655,17 @@ async def detect_contradictions_by_entities_async(
     # outside-the-try rationale. The batched fetch (m-05) cut the round-trips
     # a held slot spends on storage from ~170 to 4 across both phases; it did
     # not change which gate Path C belongs in.
-    _gate, queued_ms = await _acquire_detection_slot()
+    try:
+        _gate, queued_ms = await _acquire_detection_slot(tenant_id)
+    except BackgroundWorkDeferred as exc:
+        await defer_work(get_storage_client(), tenant_id, memory_id, "contradiction_entity", exc)
+        return
     abstentions = _JudgeAbstentions()
     abstentions_token = _judge_abstentions.set(abstentions)
     try:
+        # Before any storage read, as in Path A: a run the judge's budget
+        # cannot serve defers here rather than after the overlap query.
+        await _require_judge_admission(tenant_id)
         # The row is fetched BEFORE the lock is taken, unlike Path A. The lock
         # key carries a fingerprint of the content this run will examine (H-06)
         # and Path C — unlike Path A — is not handed that content by its
@@ -3389,19 +3750,38 @@ async def detect_contradictions_by_entities_async(
             concluded = True
             return
 
-        candidates = await sc.find_entity_overlap_candidates(
-            {
-                "memory_id": str(memory_id),
-                "tenant_id": tenant_id,
-                "fleet_id": fleet_id,
-                # Same visibility scoping as the semantic path above.
-                "visibility": new_memory.get("visibility", "scope_team"),
-                # A54 — pins the OWNER for the scope_agent tier. The tier alone
-                # matches any agent's private rows, so without this a writer can
-                # mark another agent's private memory conflicted.
-                "agent_id": new_memory.get("agent_id"),
-            }
-        )
+        try:
+            candidates = await sc.find_entity_overlap_candidates(
+                {
+                    "memory_id": str(memory_id),
+                    "tenant_id": tenant_id,
+                    "fleet_id": fleet_id,
+                    # Same visibility scoping as the semantic path above.
+                    "visibility": new_memory.get("visibility", "scope_team"),
+                    # A54 — pins the OWNER for the scope_agent tier. The tier alone
+                    # matches any agent's private rows, so without this a writer can
+                    # mark another agent's private memory conflicted.
+                    "agent_id": new_memory.get("agent_id"),
+                }
+            )
+        except (httpx.HTTPStatusError, httpx.TimeoutException) as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code != 504:
+                raise
+            # Storage caps this query (entity_overlap_statement_timeout_ms) and
+            # answers 504 when the cap fires, which it does by design when the
+            # read pool is loaded. That is a skipped check, not a defect: a
+            # WARNING instead of the ERROR traceback below. It is still
+            # recorded as unchecked in the ``finally``, and the lock is
+            # released so a later trigger can run the check.
+            logger.warning(
+                "PATH_C_DETECTION candidates_timeout memory=%s tenant=%s error=%s",
+                memory_id,
+                tenant_id,
+                type(exc).__name__,
+            )
+            failure, failure_tb = exc, traceback.format_exc()
+            return
+        candidates = [row for row in candidates if not _same_source_snapshot(new_memory, row)]
         n_candidates = len(candidates) if candidates else 0
         # CAURA-132 diag — surface Path C invocation + initial candidate
         # count. The wet-test miss class (links=2/2, no contradiction)
@@ -3556,6 +3936,8 @@ async def detect_contradictions_by_entities_async(
                     len(new_ctx),
                     ctx_sizes,
                 )
+            except BackgroundWorkDeferred:
+                raise
             except Exception as e:
                 # Fail open — keep candidates and let the LLM judge
                 # decide via the base prompt. Conservative against
@@ -3721,6 +4103,8 @@ async def detect_contradictions_by_entities_async(
                     results[0] = await _llm_contradiction_check(
                         new_content, c.get("content", ""), tenant_config
                     )
+            except BackgroundWorkDeferred:
+                raise
             except Exception as e:  # mirror gather(return_exceptions=True)
                 results[0] = e
         else:
@@ -3740,6 +4124,8 @@ async def detect_contradictions_by_entities_async(
                     )
                     for j, i in enumerate(ea_idx):
                         results[i] = _judge_contradiction(ea_raws[j])
+                except BackgroundWorkDeferred:
+                    raise
                 except Exception as e:
                     for i in ea_idx:
                         results[i] = e
@@ -3749,6 +4135,8 @@ async def detect_contradictions_by_entities_async(
                     base_raws = await _llm_contradiction_check_batch(new_content, base_cands, tenant_config)
                     for j, i in enumerate(base_idx):
                         results[i] = _judge_contradiction(base_raws[j])
+                except BackgroundWorkDeferred:
+                    raise
                 except Exception as e:
                     for i in base_idx:
                         results[i] = e
@@ -3928,8 +4316,12 @@ async def detect_contradictions_by_entities_async(
                     tenant_config,
                     overlap_candidates=candidates,
                 )
+            except BackgroundWorkDeferred:
+                raise
             except Exception:
                 logger.warning("path_d_shadow wrapper failed for %s", memory_id, exc_info=True)
+    except BackgroundWorkDeferred as exc:
+        deferred = exc
     except Exception as exc:
         logger.exception("Entity-based contradiction detection failed for %s", memory_id)
         failure, failure_tb = exc, traceback.format_exc()
@@ -3970,6 +4362,8 @@ async def detect_contradictions_by_entities_async(
         # ``return`` at every concluded outcome, so a record placed after the
         # ``finally`` would only ever see the exception path, never a run whose
         # judge abstained. The slot is already free by this point.
+        if deferred is not None:
+            await defer_work(get_storage_client(), tenant_id, memory_id, "contradiction_entity", deferred)
         if failure is not None:
             await _record_detection_lost(memory_id, tenant_id, "entity", failure, failure_tb)
 

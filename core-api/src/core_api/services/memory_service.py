@@ -9,15 +9,18 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
 from common import duplicate_memory
+from core_api import otel_spans
 from core_api.clients.storage_client import DuplicateMemoryError, get_storage_client
 from core_api.config import settings
 from core_api.middleware.per_tenant_concurrency import per_tenant_slot, per_tenant_storage_slot
 from core_api.request_phase import phase
 from core_api.services.agent_identity import ReservedAgentIdError, enforce_reserved_write_id
+from core_api.services.receipt_validation import annotate_memory_receipts
 from core_api.tasks import track_task
 
 try:
@@ -36,6 +39,7 @@ except ImportError:
         pass  # type: ignore[misc]
 
 
+from common.background_work import BackgroundWorkDeferred
 from common.constants import HOLD_KEY, QUARANTINED_MEMORY_STATUS, VECTOR_DIM
 from common.embedding import (
     embedding_configured,
@@ -96,6 +100,7 @@ from core_api.errors import (
     AUTH_FLEET_SCOPE_FORBIDDEN,
     AUTH_KEPT_PRIVATE_BY_POLICY,
     coded_detail,
+    upstream_status_is_retryable,
 )
 from core_api.request_bounds import TEXT_FIELD_CAPS, validate_write_fields
 from core_api.schemas import (
@@ -119,7 +124,14 @@ from core_api.search_trim import (
     resolve_include_derived,
     trim_reserving_fts_matches,
 )
-from core_api.services.auto_capture import CAPTURE_KEY, capture_of, stamp_capture
+from core_api.services.auto_capture import (
+    CAPTURE_KEY,
+    CAPTURED_VISIBILITY,
+    capture_of,
+    stamp_broker_capture,
+    stamp_capture,
+)
+from core_api.services.background_retry import defer_work
 from core_api.services.contradiction_detector import _pick_older, revert_unheld_loser
 from core_api.services.entity_extraction_worker import process_entity_extraction
 from core_api.services.entity_tokens import extract_entity_tokens
@@ -137,7 +149,12 @@ from core_api.services.governance_gate import (
 from core_api.services.hooks import get_hooks
 from core_api.services.memory_corrections import on_memory_corrected, on_status_corrected
 from core_api.services.organization_settings import ResolvedConfig, validate_search_profile
-from core_api.services.rules_receipt import RULES_RECEIPT_KEY, rules_receipt_from
+from core_api.services.rules_receipt import (
+    RULES_RECEIPT_KEY,
+    RULES_RECEIPT_ORIGIN_KEY,
+    rules_receipt_from,
+    rules_receipt_origin_from,
+)
 from core_api.services.system_metadata import (
     CALLER_OWNABLE_KEYS,
     NONBUSINESS_KEPT_PRIVATE_KEY,
@@ -904,6 +921,7 @@ def _memory_to_out(
     agent=lambda a: a["data"].agent_id,
     fleet=lambda a: a["data"].fleet_id,
 )
+@otel_spans.trace_create
 async def create_memory(
     data: MemoryCreate, *, is_inferred: bool = False, system_values: dict | None = None
 ) -> MemoryOut:
@@ -955,6 +973,13 @@ async def create_memory(
         from core_api.session_context import current_session_id
 
         stamp_capture(data, current_session_id())
+    # Handoff batons (D5): a baton_id only from its sender or a receiver, and
+    # the one waiting on this agent when the write names none. Platform writes
+    # are nobody's handoff work.
+    if not is_inferred and not system_values:
+        from core_api.services.baton_tagging import tag_write
+
+        data.metadata = await tag_write(data.tenant_id, data.agent_id, data.metadata, get_storage_client())
     if system_values:
         data.metadata = data.metadata or {}
         for key, value in system_values.items():
@@ -1635,6 +1660,7 @@ def _adopt_broker_evidence(item: BulkMemoryItem) -> None:
     agent=lambda a: a["data"].agent_id,
     fleet=lambda a: a["data"].fleet_id,
 )
+@otel_spans.trace_create_bulk
 async def create_memories_bulk(
     data: BulkMemoryCreate,
     *,
@@ -1642,6 +1668,7 @@ async def create_memories_bulk(
     memory_type_is_agent_set: bool | None = None,
     is_inferred: bool = False,
     from_broker: bool = False,
+    broker_install_uuid: str | None = None,
     system_values: list[dict] | None = None,
 ) -> BulkMemoryResponse:
     """Create multiple memories with per-attempt idempotency (CAURA-602).
@@ -1720,6 +1747,15 @@ async def create_memories_bulk(
         if from_broker
         else {}
     )
+    receipt_origins = {
+        i: origin
+        for i in receipts
+        if (
+            origin := rules_receipt_origin_from(
+                items[i].metadata, tenant_id=data.tenant_id, install_uuid=broker_install_uuid
+            )
+        )
+    }
     # g2.5 — and so are the holds its write gate asks for: an item the gate
     # refused comes ``quarantined``, with the gate's account of it.
     gate_holds = (
@@ -1734,6 +1770,20 @@ async def create_memories_bulk(
     for item in items:
         if item.metadata:
             item.metadata = sanitize_caller_metadata(item.metadata)
+    # The tool output the broker captured on its own is made private and marked
+    # here, once its metadata is the caller's alone, as the plugin's captures
+    # are on a single write; the scan below reads the mark (``auto_capture``).
+    captured = (
+        {i for i, item in enumerate(items) if stamp_broker_capture(item.metadata)} if from_broker else set()
+    )
+    # Handoff batons (D5), as for a single write; the broker's captures and
+    # platform batches are nobody's handoff work.
+    if not (from_broker or is_inferred or system_values):
+        from core_api.services.baton_tagging import BatonTagger
+
+        tagger = BatonTagger(data.tenant_id, data.agent_id, sc)
+        for item in items:
+            item.metadata = await tagger.tag(item.metadata)
     for item, values in zip(items, system_values or [], strict=False):
         if values:
             item.metadata = item.metadata or {}
@@ -1858,13 +1908,19 @@ async def create_memories_bulk(
     # missing, so the verdict was computed and discarded).
     governance_errors: dict[int, str] = {}
     gov_pii = tenant_config.governance_pii
-    if gov_pii.enabled:
+    if gov_pii.enabled or captured:
+        # A capture is masked even with the gate off (``GovernanceScanContent``).
+        from core_api.pipeline.steps.write.governance_scan_content import CAPTURED_ROW_POLICY
+
         for i in valid_indices:
+            policy = gov_pii if gov_pii.enabled else CAPTURED_ROW_POLICY if i in captured else None
+            if policy is None:
+                continue
             item = items[i]
-            findings = scan(item.content, enabled_categories=gov_pii.enabled_categories)
+            findings = scan(item.content, enabled_categories=policy.enabled_categories)
             if not findings:
                 continue
-            if gov_pii.action == "drop":
+            if policy.action == "drop":
                 await emit_governance_audit(
                     tenant_id=data.tenant_id,
                     agent_id=data.agent_id,
@@ -1875,7 +1931,7 @@ async def create_memories_bulk(
                     critical=True,
                 )
                 governance_errors[i] = "rejected by content policy: sensitive data detected"
-            elif gov_pii.action == "mask":
+            elif policy.action == "mask":
                 await emit_governance_audit(
                     tenant_id=data.tenant_id,
                     agent_id=data.agent_id,
@@ -2342,6 +2398,8 @@ async def create_memories_bulk(
             metadata.setdefault(SYSTEM_NAMESPACE, {})[HOLD_KEY] = item_hold
         if i in receipts:
             metadata.setdefault(SYSTEM_NAMESPACE, {})[RULES_RECEIPT_KEY] = receipts[i]
+        if i in receipt_origins:
+            metadata.setdefault(SYSTEM_NAMESPACE, {})[RULES_RECEIPT_ORIGIN_KEY] = receipt_origins[i]
 
         entity_link_dicts = [
             {"entity_id": str(link.entity_id), "role": link.role} for link in item.entity_links
@@ -2408,7 +2466,7 @@ async def create_memories_bulk(
             "ts_valid_start": ts_valid_start.isoformat() if ts_valid_start else None,
             "ts_valid_end": ts_valid_end.isoformat() if ts_valid_end else None,
             "status": status,
-            "visibility": data.visibility or "scope_team",
+            "visibility": CAPTURED_VISIBILITY if i in captured else data.visibility or "scope_team",
             "entity_links": entity_link_dicts,
             # A62 — batch-level, because the only caller that passes True writes
             # a batch that is entirely system-materialised (insights). Absent
@@ -4038,7 +4096,7 @@ def _merged_metadata(stored: dict, metadata_patch: dict) -> dict:
     return merged
 
 
-@scoped("enrichment", tenant="tenant_id", agent="agent_id", fleet="fleet_id")
+@scoped("enrichment", tenant="tenant_id", agent="agent_id", fleet="fleet_id", background=True)
 async def _enrich_memory_background(
     memory_id: UUID,
     content: str,
@@ -4145,6 +4203,9 @@ async def _enrich_memory_background(
 
     try:
         enrichment = await enrich_memory(content, tenant_config)
+    except BackgroundWorkDeferred as exc:
+        await defer_work(get_storage_client(), tenant_id, memory_id, "enrichment", exc)
+        return None
     except (ValueError, RuntimeError, OpenAIError, GoogleAPIError) as exc:
         logger.exception("Background enrichment LLM call failed for memory %s", memory_id)
         await _record_enrich_stranded(
@@ -4449,6 +4510,7 @@ async def _enrich_memory_background(
     return governed_row
 
 
+@otel_spans.trace_delete
 async def soft_delete_memory(memory_id: UUID, tenant_id: str) -> dict:
     """Soft-delete one memory and every row derived from it.
 
@@ -4614,6 +4676,7 @@ _EDIT_KEPT_IF_SET_FIELDS: frozenset[str] = frozenset({"title", "ts_valid_start",
 
 
 @scoped("update", tenant="tenant_id", agent="agent_id")
+@otel_spans.trace_update
 async def update_memory(
     memory_id: UUID,
     tenant_id: str,
@@ -5024,6 +5087,13 @@ async def update_memory(
         # corrupting the audit-log ``old`` field.
         raw_meta = mem.get("metadata_")
         old_meta = raw_meta if raw_meta is not None else mem.get("metadata")
+        # Handoff batons (D5): a new baton_id only from that baton's sender or a
+        # receiver (the editor, else the row's author).
+        new_baton = (data.metadata or {}).get("baton_id")
+        if new_baton is not None and new_baton != (old_meta or {}).get("baton_id"):
+            from core_api.services.baton_tagging import tag_write
+
+            data.metadata = await tag_write(tenant_id, agent_id or mem.get("agent_id"), data.metadata, sc)
         # oss-0814-l-08 — PATCH is the third surface on which a caller supplies
         # metadata, and the only one C25's write-time snapshot cannot see: that
         # set was taken from the CREATE payload and is already on its way to (or
@@ -5056,6 +5126,24 @@ async def update_memory(
                     **replaced,
                     SYSTEM_NAMESPACE: {**(replaced.get(SYSTEM_NAMESPACE) or {}), CAPTURE_KEY: captured},
                 }
+            # Replacing caller metadata cannot replace the broker's original
+            # receipt or the protected binding captured with it.
+            original_system = (old_meta or {}).get(SYSTEM_NAMESPACE)
+            if isinstance(original_system, dict):
+                receipt_provenance = {
+                    key: original_system[key]
+                    for key in (RULES_RECEIPT_KEY, RULES_RECEIPT_ORIGIN_KEY)
+                    if key in original_system
+                }
+                if receipt_provenance:
+                    replaced = patch["metadata_"] or {}
+                    patch["metadata_"] = {
+                        **replaced,
+                        SYSTEM_NAMESPACE: {
+                            **(replaced.get(SYSTEM_NAMESPACE) or {}),
+                            **receipt_provenance,
+                        },
+                    }
         elif data.metadata is None:
             # Surface the breaking change explicitly: pre-PR
             # ``{"metadata": null}`` cleared the column. The
@@ -5965,6 +6053,13 @@ def _extract_history_hint(query: str) -> bool:
                 r"(started|joined|began|moved|arrived|signed|switched)\b",
                 r"\b(changed|switched|moved|upgraded|downgraded|renamed) from\b",
                 r"\bbefore (i|we|you|he|she|they|the (switch|change|move))\b",
+                # "Before it was last changed: ...", "before this got updated" —
+                # past tense only, so "before it changes" stays a present query.
+                r"\bbefore (it|this|that)( was| got| had been)?( last| recently)? "
+                r"(changed|updated|replaced|switched|edited|corrected)\b",
+                # "before the last update" — the qualifier makes it past; a bare
+                # "before the update ships" stays quiet.
+                r"\bbefore the (last|latest|most recent|recent) (change|update|switch|migration)\b",
                 r"\b(old|former|previous|original|earlier) "
                 r"(value|address|role|title|team|setup|setting|config|plan|ratio|schedule|version)\b",
             )
@@ -6126,6 +6221,7 @@ def _extract_temporal_date_range(
 
 
 @scoped(None, tenant="tenant_id", agent="caller_agent_id")
+@otel_spans.trace_search
 async def search_memories(
     tenant_id: str,
     query: str,
@@ -6183,7 +6279,7 @@ async def search_memories(
     #
     # Diagnostic mode requires the pipeline path for score introspection
     if _USE_PIPELINE_SEARCH or diagnostic:
-        return await _search_memories_pipeline(
+        results = await _search_memories_pipeline(
             tenant_id,
             query,
             fleet_ids=fleet_ids,
@@ -6213,6 +6309,9 @@ async def search_memories(
             empty_hint_ctx=empty_hint_ctx,
             verified_only=verified_only,
             baton_id=baton_id,
+        )
+        return await annotate_memory_receipts(
+            results, authorized_tenant_ids=set(readable_tenant_ids or [tenant_id])
         )
     logger.warning("legacy search path invoked; this path is deprecated and scheduled for removal")
     # The legacy path bumps recall_count unconditionally (no caller-agent gate,
@@ -6256,7 +6355,9 @@ async def search_memories(
     from core_api.services.memory_exposure import schedule_exposure
 
     schedule_exposure(legacy_results, agent_id=caller_agent_id, tenant_id=tenant_id)
-    return legacy_results
+    return await annotate_memory_receipts(
+        legacy_results, authorized_tenant_ids=set(readable_tenant_ids or [tenant_id])
+    )
 
 
 async def _search_memories_pipeline(
@@ -6375,12 +6476,26 @@ async def _search_memories_pipeline(
         from core_api.pipeline.step import StepOutcome
 
         failed_steps = [s for s in result.steps if s.outcome == StepOutcome.FAILED]
-        if failed_steps and failed_steps[-1].error:
+        error = failed_steps[-1].error if failed_steps else None
+        if error is not None:
             logger.error(
                 "Search pipeline step %r failed: %s",
                 failed_steps[-1],
-                failed_steps[-1].error,
+                error,
             )
+        # A storage 5xx or 429 is not a search bug, and a retry can succeed.
+        # The one production hit is the reader's 504 when the scored search
+        # reaches its statement timeout. Re-raised as itself, it reaches
+        # ``app.upstream_http_error_handler``, which answers REST with a
+        # retryable 503, and MCP ``caura_recall`` answers it with the upstream
+        # status's code. Turned into the 500 below, as it used to be, a search
+        # that timed out under load read as a crash, and ``/search`` logged it
+        # with ``error: false``: that route treats an ``HTTPException`` as an
+        # expected outcome.
+        if isinstance(error, httpx.HTTPStatusError) and upstream_status_is_retryable(
+            error.response.status_code
+        ):
+            raise error
         raise HTTPException(status_code=500, detail="Search pipeline failed unexpectedly")
 
     if diagnostic and diagnostic_ctx is not None:

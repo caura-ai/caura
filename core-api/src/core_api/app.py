@@ -56,6 +56,7 @@ from core_api.middleware.request_timeout import (
     _TIMEOUT_OPT_OUT_PATHS,
     RequestTimeoutMiddleware,
 )
+from core_api.otel_spans import FASTAPI_TELEMETRY, configure_tracing, shutdown_tracing
 from core_api.routes.agents import router as agents_router
 from core_api.routes.audit import router as audit_router
 from core_api.routes.batons import router as batons_router
@@ -70,6 +71,7 @@ from core_api.routes.fleet import router as fleet_router
 from core_api.routes.health import router as health_router
 from core_api.routes.insights import router as insights_router
 from core_api.routes.interview import router as interview_router
+from core_api.routes.keystone_fetches import router as keystone_fetches_router
 from core_api.routes.keystones import router as keystones_router
 from core_api.routes.keystones import versions_router as keystone_versions_router
 from core_api.routes.lifecycle import router as lifecycle_router
@@ -82,12 +84,14 @@ from core_api.routes.reports import router as reports_router
 from core_api.routes.scheduler_lease import router as scheduler_lease_router
 from core_api.routes.search_explain import router as search_explain_router
 from core_api.routes.settings import router as settings_router
+from core_api.routes.skill_delivery import router as skill_delivery_router
 from core_api.routes.skills_inbox import router as skills_inbox_router
 from core_api.routes.stats import router as stats_router
 from core_api.routes.stm import router as stm_router
 from core_api.routes.telemetry import router as telemetry_router
 from core_api.routes.usage import router as usage_router
 from core_api.routes.value import router as value_router
+from core_api.services import neo4j_graph
 from core_api.session_context import SessionHeaderMiddleware
 from core_api.tasks import cancel_all_tasks
 
@@ -301,8 +305,8 @@ async def _flush_one_tenant(tid: str, tevs: list[dict]) -> None:
         # an httpx error, not ``TimeoutError``.
         logger.error(
             "audit batch flush for tenant=%s (events=%d) could not acquire a "
-            "storage_write slot within %ss; events lost from this tenant's "
-            "slice so the other tenants' flush is not held behind it",
+            "storage_write slot within %ss; deferring this tenant's slice "
+            "to the queue's retry policy",
             tid,
             len(tevs),
             budget,
@@ -310,7 +314,7 @@ async def _flush_one_tenant(tid: str, tevs: list[dict]) -> None:
         raise
     except Exception:
         logger.exception(
-            "audit batch flush failed for tenant=%s (events=%d); events lost from this tenant's slice",
+            "audit batch flush failed for tenant=%s (events=%d); deferring to the queue's retry policy",
             tid,
             len(tevs),
         )
@@ -407,10 +411,13 @@ async def _shut_down(
         from core_api.services.session_tracker import uninstall as uninstall_session_tracker
 
         shutdown_steps.append(uninstall_session_tracker(session_tracker))
+    # The Neo4j driver closes once the task drain above has settled the
+    # extractions that write through it; a no-op when NEO4J_URI is unset.
     shutdown_steps.extend(
         [
             event_bus.stop(),
             get_storage_client().close(),
+            neo4j_graph.close(),
         ]
     )
     for coro in shutdown_steps:
@@ -435,6 +442,13 @@ async def lifespan(app):
 
     # Validate before initializing providers or accepting any request.
     _validate_startup_settings(app_settings)
+    from common.background_work import set_background_reserver
+
+    set_background_reserver(
+        lambda **payload: get_storage_client().reserve_background_attempt(**payload),
+        lambda **payload: get_storage_client().release_background_attempt(**payload),
+        lambda **payload: get_storage_client().check_background_admission(**payload),
+    )
 
     # Increase default thread pool for concurrent LLM calls via asyncio.to_thread()
     import asyncio as _aio
@@ -457,6 +471,10 @@ async def lifespan(app):
             logger.info("Sentry initialized")
         except ImportError:
             logger.warning("sentry-sdk not installed, skipping Sentry init")
+
+    # OpenTelemetry memory spans: exported only when OTEL_EXPORTER_OTLP_ENDPOINT
+    # is set, and never in place of a provider ddtrace already installed.
+    configure_tracing()
 
     # CAURA-595: bridge ``settings.<KEY>`` credential values into
     # ``os.environ`` so the shared ``common.llm._credentials`` and
@@ -551,9 +569,9 @@ async def lifespan(app):
                 # Per-tenant failures don't abort sibling tenants;
                 # ``return_exceptions=True`` lets every group's outcome land,
                 # then we re-raise the last error and attach the actually-failed
-                # event count via ``failed_event_count`` so ``_drain_and_flush``
-                # can credit the surviving tenants to ``_flushed_count`` instead
-                # of marking the whole chunk lost.
+                # events via ``failed_events`` so ``_drain_and_flush`` retries
+                # only those tenants and credits the surviving tenants once.
+                # Keep ``failed_event_count`` for interruption accounting.
                 by_tenant: dict[str | object, list[dict]] = {}
                 for ev in events:
                     # ``.get()`` so a malformed event missing tenant_id can't
@@ -618,16 +636,16 @@ async def lifespan(app):
                     and not isinstance(r, asyncio.CancelledError)
                 ]
 
-                # Count actually-lost events across all failure buckets.
-                # ``_drain_and_flush`` reads ``failed_event_count`` from the
-                # raised exception to keep ``_flushed_count`` /
-                # ``_failed_count`` accounting accurate when only some
-                # tenants in the chunk fail.
-                total_failed_events = sum(
-                    len(tevs)
+                # Preserve the exact failed subset, including stable write
+                # keys, across the queue boundary. A count alone cannot tell
+                # the queue which tenants have already committed.
+                failed_events = [
+                    ev
                     for (_tid, tevs), r in zip(tasks, results, strict=True)
                     if isinstance(r, BaseException)
-                )
+                    for ev in tevs
+                ]
+                total_failed_events = len(failed_events)
 
                 # Priority order: cancel → other_base → errors. Cancellation
                 # wins so shutdown signals propagate even if a co-occurring
@@ -637,10 +655,12 @@ async def lifespan(app):
                 if cancel_errors:
                     e_cancel = cancel_errors[-1]
                     e_cancel.failed_event_count = total_failed_events  # type: ignore[attr-defined]
+                    e_cancel.failed_events = failed_events  # type: ignore[attr-defined]
                     raise e_cancel
                 if other_base:
                     e_base = other_base[-1]
                     e_base.failed_event_count = total_failed_events  # type: ignore[attr-defined]
+                    e_base.failed_events = failed_events  # type: ignore[attr-defined]
                     raise e_base
                 if errors:
                     # Single-tenant failure: re-raise the underlying error
@@ -654,12 +674,14 @@ async def lifespan(app):
                     if len(errors) == 1:
                         last_error = errors[-1]
                         last_error.failed_event_count = total_failed_events  # type: ignore[attr-defined]
+                        last_error.failed_events = failed_events  # type: ignore[attr-defined]
                         raise last_error
                     eg = ExceptionGroup(
                         f"audit batch flush failed for {len(errors)} tenants",
                         errors,
                     )
                     eg.failed_event_count = total_failed_events  # type: ignore[attr-defined]
+                    eg.failed_events = failed_events  # type: ignore[attr-defined]
                     raise eg
 
             audit_queue = AuditEventQueue(
@@ -735,7 +757,21 @@ async def lifespan(app):
 
         invalidation_listener = settings_cache_relay.start_listener(invalidate_cache, clear_cache)
 
-        yield
+        from core_api.services.background_retry import retry_loop
+
+        retry_task = asyncio.create_task(retry_loop(), name="background-model-retries")
+        loops = [retry_task]
+        if neo4j_graph.enabled():
+            from core_api.services.neo4j_sweep import sweep_loop
+
+            loops.append(asyncio.create_task(sweep_loop(), name="neo4j-liveness-sweep"))
+        try:
+            yield
+        finally:
+            for task in loops:
+                task.cancel()
+            await asyncio.gather(*loops, return_exceptions=True)
+            set_background_reserver(None)
 
         await settings_cache_relay.stop_listener(invalidation_listener)
         await _shut_down(
@@ -746,6 +782,7 @@ async def lifespan(app):
             usage_ledger=usage_ledger,
             session_tracker=session_tracker,
         )
+        await shutdown_tracing()
         executor.shutdown(wait=False)
 
 
@@ -822,6 +859,9 @@ app = FastAPI(
     openapi_url="/api/openapi.json",
     openapi_tags=OPENAPI_TAGS,
     lifespan=lifespan,
+    # FastAPI's native OpenTelemetry request spans: kept beside our memory
+    # spans, but not under ddtrace, and with no OTel logs (otel_spans).
+    telemetry=FASTAPI_TELEMETRY,
 )
 configure_swagger_ui(app)
 
@@ -1228,10 +1268,10 @@ async def upstream_http_error_handler(request: Request, exc: httpx.HTTPStatusErr
     raw ``HTTPStatusError``). ``response`` is a required, non-Optional field
     on ``HTTPStatusError``, so it's always present.
     """
-    from core_api.errors import code_for_status, make_error_payload
+    from core_api.errors import code_for_status, make_error_payload, upstream_status_is_retryable
 
     status = exc.response.status_code
-    if status < 500 and status != 429:
+    if not upstream_status_is_retryable(status):
         raise exc
 
     logger.warning(
@@ -1255,12 +1295,14 @@ app.include_router(settings_router, prefix="/api/v1")
 app.include_router(agents_router, prefix="/api/v1")
 app.include_router(fleet_router, prefix="/api/v1")
 app.include_router(documents_router, prefix="/api/v1")
+app.include_router(skill_delivery_router, prefix="/api/v1")
 app.include_router(reports_router, prefix="/api/v1")
 # Skill Factory Phase 2 — HITL Skills Inbox. Serves every tenant: every
 # skills write is staged until approved here, whatever
 # ``org_settings.skills_factory.enabled`` says.
 app.include_router(skills_inbox_router, prefix="/api/v1")
 app.include_router(keystones_router, prefix="/api/v1")
+app.include_router(keystone_fetches_router, prefix="/api/v1")
 app.include_router(keystone_versions_router, prefix="/api/v1")
 # Rename compatibility (2026-08-14): the keystones REST surface
 # shipped under the old brand prefix and customer scripts call it. The

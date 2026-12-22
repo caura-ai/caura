@@ -25,6 +25,7 @@ _DESCRIPTION = (
 
 _SPEC = ToolSpec(
     name="caura_evolve",
+    title="Report outcome",
     description=_DESCRIPTION,
     handler=mcp_server.caura_evolve,
     plugin_exposed=True,
@@ -40,6 +41,7 @@ _SPEC = ToolSpec(
         "INVALID_ARGUMENTS",
         "MISSING_AGENT_ID",
         "PLAN_LIMIT_READ_ONLY",
+        "RATE_LIMITED",
         "REQUEST_BUDGET_EXCEEDED",
         "UNAUTHORIZED",
         "UNAVAILABLE",

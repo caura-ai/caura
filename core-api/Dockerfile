@@ -11,16 +11,16 @@
 ARG DD_APM_ENABLED=false
 # Pinned by digest (tag :1 floats) so the embedded binary is reproducible.
 # datadog/serverless-init:1 as of 2026-06-30; bump deliberately.
-FROM datadog/serverless-init:1@sha256:30c3fcfd9c642ae064f716f6dcb05d9b11ce232146cc71fecb47e09b23b242f0 AS dd-bin
+FROM datadog/serverless-init:1@sha256:2071424e9bfec71b45af61c44d88a1315f6d0363920c82219086b4414c652b1a AS dd-bin
 # python:3.12-slim (3.12.15 on 2026-10-07) and uv are pinned by digest, as their
 # tags move (L-67); Dependabot's docker updates propose each new digest.
-FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704 AS dd-apm-true
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS dd-apm-true
 COPY --from=dd-bin /datadog-init /dd/datadog-init
-FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704 AS dd-apm-false
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS dd-apm-false
 RUN mkdir -p /dd
 FROM dd-apm-${DD_APM_ENABLED} AS dd-apm-src
 
-FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704 AS builder
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
 
 WORKDIR /app
 
@@ -48,7 +48,9 @@ ARG WITH_INGEST=0
 # DD_APM_ENABLED pulls in the ddtrace tracer via the ``datadog`` extra; only the
 # SaaS build sets it, so OSS / on-prem images carry no Datadog Python code.
 ARG DD_APM_ENABLED=false
-RUN EXTRAS="--extra pubsub"; \
+# ``otel`` (OTLP span exporter) is always installed: it stays inert until an
+# operator sets OTEL_EXPORTER_OTLP_ENDPOINT (core_api.otel_spans).
+RUN EXTRAS="--extra pubsub --extra otel"; \
     if [ "$WITH_INGEST" = "1" ]; then EXTRAS="$EXTRAS --extra ingest"; fi; \
     if [ "$DD_APM_ENABLED" = "true" ]; then EXTRAS="$EXTRAS --extra datadog"; fi; \
     uv export --frozen --no-dev $EXTRAS --no-emit-project \
@@ -88,7 +90,7 @@ COPY static/ /app/static/
 
 
 # ── Production image ──
-FROM python:3.12-slim@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704 AS runtime
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 \

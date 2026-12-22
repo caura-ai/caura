@@ -4,6 +4,34 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [2.29.2](https://github.com/caura-ai/caura/compare/plugin-v2.29.1...plugin-v2.29.2) (2026-12-02)
+
+
+### Dependencies
+
+* **plugin:** bump @types/node from 26.6.6 to 26.6.11 in /plugin in the npm-minor-patch group ([#2529](https://github.com/caura-ai/caura/issues/2529)) ([118f161](https://github.com/caura-ai/caura/commit/118f161766474bf74e92c92d96c820f6632421e8))
+
+## [2.29.1](https://github.com/caura-ai/caura/compare/plugin-v2.29.0...plugin-v2.29.1) (2026-11-26)
+
+
+### Bug Fixes
+
+* **plugin:** ground personalized advice in recalled memories ([#2521](https://github.com/caura-ai/caura/issues/2521)) ([7c8bbb1](https://github.com/caura-ai/caura/commit/7c8bbb14a1c60bcf6e26f6df44c1be4d4cccb795))
+
+## [2.29.0](https://github.com/caura-ai/caura/compare/plugin-v2.28.2...plugin-v2.29.0) (2026-11-15)
+
+
+### Features
+
+* **core-api:** MCP tool annotations and a directory tool surface ([#2441](https://github.com/caura-ai/caura/issues/2441)) ([a3952a8](https://github.com/caura-ai/caura/commit/a3952a880af0793e18d9ff345d43ae33259c208f))
+
+## [2.28.2](https://github.com/caura-ai/caura/compare/plugin-v2.28.1...plugin-v2.28.2) (2026-11-08)
+
+
+### Bug Fixes
+
+* **core-api:** one admission policy for REST and MCP calls ([#2363](https://github.com/caura-ai/caura/issues/2363)) ([6ab3c29](https://github.com/caura-ai/caura/commit/6ab3c29adf8a759ee1c2f5e12c428f958edc364f))
+
 ## [2.28.1](https://github.com/caura-ai/caura/compare/plugin-v2.28.0...plugin-v2.28.1) (2026-11-06)
 
 

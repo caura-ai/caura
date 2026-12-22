@@ -122,6 +122,8 @@ from common.models import (
     Memory,
     MemoryConflict,
     MemoryEntityLink,
+    MemoryProjection,
+    ProjectionModel,
     Relation,
     RelationEvidence,
 )
@@ -545,6 +547,55 @@ def _fts_guard_clause(query: str, ts_query: ColumnElement[Any]) -> ColumnElement
     return Memory.search_vector.op("@@")(ts_query) if query and query.strip() else false()
 
 
+def _successor_fts_clause(
+    query: str,
+    ts_query: ColumnElement[Any],
+    *,
+    tenant_id: str,
+    readable_tenant_ids: list[str] | None,
+) -> ColumnElement[bool]:
+    """True when the row that superseded this one is ALSO a lexical match for the query.
+
+    Path A marks the older row ``conflicted`` and points the newer row at it via
+    ``supersedes_id``. The conflicted carve-out below exists for queries that name
+    the older row specifically ("Wayne #0000" vs a successor about "Wayne #0704"):
+    there the successor does not match and the older row must stay visible. When
+    the successor matches the same query just as well, the query is about the
+    shared subject, not the old row, and surfacing the old row serves a stale claim
+    next to its correction. ``false()`` for a blank query, like ``_fts_guard_clause``.
+
+    UNCORRELATED on purpose: ``(id, tenant_id) IN (superseded rows)``, not
+    ``EXISTS (... WHERE successor.supersedes_id = memories.id)``. The two select the
+    same rows, but a correlated subquery in a scan's filter is parallel-restricted,
+    so Postgres runs the whole scan in one process. The scored search's ingredients
+    CTE scores every row of the tenant, and the correlated form (#2373) took it
+    from a parallel plan to a serial one: on a tenant of ~240k memories, the same
+    ~4.2M buffer reads ran in 1.5 s with four workers and in about 6 s without
+    them. ``test_scored_search_row_filters_parallel_safe`` holds this.
+
+    ``supersedes_id IS NOT NULL`` keeps NULL out of the list, so ``NOT IN`` (the
+    carve-out negates this clause) cannot go NULL. The tenant bound changes no
+    result: the successor must share the row's tenant, and the row filters already
+    limit that to the caller's tenants. It keeps the list to those tenants instead
+    of every tenant's rows that match the query.
+    """
+    if not (query and query.strip()):
+        return false()
+    successor = aliased(Memory)
+    superseded = select(successor.supersedes_id, successor.tenant_id).where(
+        successor.supersedes_id.is_not(None),
+        (
+            successor.tenant_id.in_(readable_tenant_ids)
+            if readable_tenant_ids
+            else successor.tenant_id == tenant_id
+        ),
+        successor.deleted_at.is_(None),
+        successor.status.notin_(("outdated", "conflicted", QUARANTINED_MEMORY_STATUS)),
+        successor.search_vector.op("@@")(ts_query),
+    )
+    return tuple_(Memory.id, Memory.tenant_id).in_(superseded)
+
+
 def _scored_search_row_filters(
     *,
     tenant_id: str,
@@ -561,6 +612,7 @@ def _scored_search_row_filters(
     valid_at: datetime | None,
     verified_only: bool = False,
     baton_id: str | None = None,
+    successor_fts: ColumnElement[bool] | None = None,
 ) -> list[tuple[str, ColumnElement[bool]]]:
     """The scored search's row-level filters, each named for what it removes.
 
@@ -574,7 +626,8 @@ def _scored_search_row_filters(
 
     ``fts_guard`` is the query's ``search_vector @@ plainto_tsquery`` match
     (``false()`` for a blank query), built by the caller because the scorer
-    also projects it.
+    also projects it. ``successor_fts`` (``_successor_fts_clause``) narrows the
+    conflicted carve-out; omitted, the carve-out keeps its older, wider form.
     """
     row_filters: list[tuple[str, ColumnElement[bool]]] = [
         # Multi-tenant read predicate: when ``readable_tenant_ids``
@@ -671,12 +724,24 @@ def _scored_search_row_filters(
         # conflicted row un-demoted, and load_and_serialize still injects its
         # supersedes successor so both sides are visible. ``outdated`` stays
         # fully excluded.
+        #
+        # The carve-out applies only while the row's successor does NOT match
+        # the query too. ``plainto_tsquery`` matches every row containing all of
+        # the query's words, so a present-state question about a subject ("which
+        # REST version does billing-api expose?") matched the stale row in most
+        # corrections and served it next to its successor (fleet-bench: the old
+        # fact stayed in the top 5 for 88% of recognised and missed corrections).
+        # A query that names the old row specifically still keeps it: its
+        # successor does not match.
+        carve_out = and_(Memory.status == "conflicted", fts_guard)
+        if successor_fts is not None:
+            carve_out = and_(carve_out, ~successor_fts)
         row_filters.append(
             (
                 "status_superseded",
                 or_(
                     Memory.status.notin_(("outdated", "conflicted")),
-                    and_(Memory.status == "conflicted", fts_guard),
+                    carve_out,
                 ),
             )
         )
@@ -694,6 +759,21 @@ def _scored_search_row_filters(
         # an over-eager enrichment date can't silently hide a semantically
         # strong memory from historical-question queries.
     return row_filters
+
+
+# Which rows of a field page ship their embedding (``memory_field_page``).
+FIELD_PAGE_EMBEDDINGS = frozenset({"all", "unplaced", "none"})
+
+# The most rows a windowed field signature reads: as many as a field shows.
+FIELD_SIGNATURE_MAX_WINDOW = 50_000
+
+# A memory row's version: PostgreSQL's ``xmin``, which every UPDATE of the row
+# changes and a physical replica reports unchanged. ``memories`` has no column
+# that moves exactly when the embedding does, so a saved field position names
+# the row version it was computed from, and is skipped if the row has changed
+# since (``projection_positions_save``). Any update counts, so a recall bump in
+# between skips a position too; the memory is placed again on the next read.
+_MEMORY_ROW_VERSION: ColumnElement[Any] = literal_column("memories.xmin::text").label("row_version")
 
 
 def _encode_embedding_f32(embedding: Any) -> str | None:
@@ -901,6 +981,20 @@ def _entity_compatible_groups(cluster_ids: list[UUID], names: dict[UUID, str]) -
 # ``memory_find_near_duplicate_pairs``). ``scope_agent`` is private to its
 # author and never becomes part of a shared crystal.
 _CRYSTALLIZER_SHARED_VISIBILITIES = ("scope_team", "scope_org")
+
+# Above this many rows, a fleet's dedup candidates find their neighbours
+# through ``ix_memories_embedding_hnsw`` rather than by scoring every row of
+# the fleet. Scoring costs ~10µs a row, so a fleet this size costs ~20ms a
+# candidate and a 500-row batch stays well inside its statement timeout. See
+# ``memory_find_near_duplicate_pairs``.
+_DEDUP_EXACT_FLEET_MAX_ROWS = 2000
+
+# Above this many entities of one type in a tenant, the nightly entity
+# duplicate merge finds an entity's neighbours through
+# ``ix_entities_name_embedding_hnsw`` rather than by scoring every entity of the
+# type. Scoring costs ~7µs a row, so this is ~35ms an entity. See
+# ``entity_resolve_duplicates``.
+_ENTITY_DEDUP_EXACT_GROUP_MAX_ROWS = 5000
 
 
 # The rows Forge may distil into skill candidates, which any credential of the
@@ -1903,11 +1997,16 @@ _PURGE_TENANT_TABLES: tuple[str, ...] = (
     "memory_correction",
     # Handoff batons (migration 076): their own tenant_id and no parent here.
     "baton_recipient",
+    # Saved field positions (migration 078): same reasoning as the value
+    # metering tables above.
+    "memory_projections",
     "memories",
     "entities",
     "agents",
     # Deleted agents' ids (migration 077): no foreign key, ids only.
     "agent_tombstones",
+    # The tenant's saved field-layout fit (migration 078): numbers only.
+    "projection_models",
     "fleet_nodes",
     "audit_log",
     # The tamper-evident chain head for ``audit_log`` (migration 025). Listed
@@ -1919,6 +2018,8 @@ _PURGE_TENANT_TABLES: tuple[str, ...] = (
     # Every version's snapshot holds the tenant's keystone text (migration 061),
     # so the history goes with the documents it copies.
     "keystone_versions",
+    # Install-bound rule fetch records (079) carry tenant and fleet ids.
+    "keystone_fetches",
     "analysis_reports",
     "dedup_reviews",
     "background_task_log",
@@ -1950,6 +2051,9 @@ _PURGE_TENANT_TABLES: tuple[str, ...] = (
     # Usage metering (migration 066): counts only, but keyed by the tenant and
     # its agents, so they go with it.
     "llm_usage_minutes",
+    "background_model_work",
+    "background_model_reservations",
+    "background_model_budgets",
     "value_usage_minutes",
     # Value metering (migration 067); ``memory_origins`` and ``memory_reuse``
     # are listed ahead of ``memories`` above.
@@ -2001,6 +2105,7 @@ _PURGE_ORG_KEYED_TABLES: tuple[str, ...] = (
 # fleet-scoped run data.
 _PURGE_FLEET_TABLES: tuple[str, ...] = (
     "relations",
+    "keystone_fetches",
     # Carries its own ``fleet_id``, so once it joined the tenant purge it had
     # to join this one: a fleet teardown that skipped it would leave the
     # fleet's conflict rows behind in a SHARED tenant, which is the one thing
@@ -2316,6 +2421,10 @@ class MemoryContentChangedError(Exception):
     Answered 409 ``MEMORY_CONTENT_CHANGED`` by ``app``. Nothing was written: the
     patch describes text the row no longer holds.
     """
+
+
+class ConflictReviewConflictError(Exception):
+    """The pair is unavailable or its state no longer supports the decision."""
 
 
 def _fleet_scope(column, fleet_id: str | None):
@@ -3262,6 +3371,8 @@ class PostgresService:
                     )
                     .values(**values)
                 )
+                if "embedding" in values:
+                    await self._drop_projections(session, tenant_id=tenant_id, memory_id=memory_id)
             if metadata_patch:
                 # Single-statement JSONB merge — concurrent merges are
                 # last-writer-wins per key but never corrupt the doc.
@@ -3847,7 +3958,24 @@ class PostgresService:
                 .where(Memory.id == memory_id, Memory.tenant_id == tenant_id, Memory.deleted_at.is_(None))
                 .values(**values)
             )
-            return (result.rowcount or 0) > 0  # type: ignore[attr-defined]
+            updated = (result.rowcount or 0) > 0  # type: ignore[attr-defined]
+            if updated:
+                await self._drop_projections(session, tenant_id=tenant_id, memory_id=memory_id)
+            return updated
+
+    @staticmethod
+    async def _drop_projections(session: AsyncSession, *, tenant_id: str, memory_id: UUID) -> None:
+        """Forget a memory's saved field positions, in the caller's transaction.
+
+        A position was computed from the vector the memory had then; once the
+        vector changes, the field must place it again rather than show it where
+        its old embedding put it.
+        """
+        await session.execute(
+            delete(MemoryProjection).where(
+                MemoryProjection.tenant_id == tenant_id, MemoryProjection.memory_id == memory_id
+            )
+        )
 
     # ------------------------------------------------------------------
     # B) Content hash / dedup
@@ -4185,7 +4313,7 @@ class PostgresService:
         resolution_note: str | None = None,
         resolved_by: str | None = None,
     ) -> bool:
-        """D11 — record a reviewer's decision. Returns True iff a row moved.
+        """Apply supported resolved effects and record the review atomically.
 
         CAS on ``review_status = 'pending'``. Two reviewers opening the same
         queue is the normal case, not the edge case: without the compare the
@@ -4203,6 +4331,161 @@ class PostgresService:
         if resolution_action is not None and resolution_action not in ACTIONS:
             raise ValueError(f"resolution_action {resolution_action!r} must be one of {ACTIONS}")
         async with get_session() as session:
+            review_values: dict[str, Any] = {}
+            if review_status == "resolved":
+                lookup = select(MemoryConflict).where(
+                    MemoryConflict.id == conflict_id,
+                    MemoryConflict.tenant_id == tenant_id,
+                    MemoryConflict.review_status == "pending",
+                )
+                proposal = (await session.execute(lookup)).scalar_one_or_none()
+                if proposal is None:
+                    return False
+                pair_ids = {proposal.new_memory_id, proposal.old_memory_id}
+                # Parents first, globally ordered: deletion takes the same
+                # parent-before-conflict order before cascading to this record.
+                pair = list(
+                    (await session.execute(_ordered_memory_lock_select(list(pair_ids), tenant_id)))
+                    .scalars()
+                    .all()
+                )
+                conflict = (
+                    await session.execute(lookup.with_for_update().execution_options(populate_existing=True))
+                ).scalar_one_or_none()
+                if conflict is None:
+                    return False
+                if (
+                    len(pair_ids) != 2
+                    or len(pair) != 2
+                    or pair_ids != {conflict.new_memory_id, conflict.old_memory_id}
+                    or await session.scalar(select(_tenant_suppressed(tenant_id)))
+                ):
+                    raise ConflictReviewConflictError("Conflict pair is unavailable or changed")
+                chosen = resolution_action if resolution_action is not None else conflict.action
+                if chosen not in {"replace", "supersede", "mark_disputed", "no_op"}:
+                    raise ValueError(
+                        "This action requires additional resolution input; review remains pending"
+                    )
+                resolution_action = chosen
+                live = {"active", "pending", "confirmed"}
+                if any(row.status not in live | set(CONTRADICTED_STATUSES) for row in pair):
+                    raise ConflictReviewConflictError("Conflict pair is unavailable or changed")
+                left, right = pair
+                for row, other in ((left, right), (right, left)):
+                    if row.supersedes_id not in (None, other.id):
+                        raise ConflictReviewConflictError("Conflict chain has changed")
+                holder = await session.scalar(
+                    select(Memory.id)
+                    .where(
+                        Memory.tenant_id == tenant_id,
+                        Memory.deleted_at.is_(None),
+                        Memory.id.not_in(pair_ids),
+                        Memory.supersedes_id.in_(pair_ids),
+                    )
+                    .limit(1)
+                )
+                if holder is not None:
+                    raise ConflictReviewConflictError("Another chain still holds this pair")
+                others = (
+                    (
+                        await session.execute(
+                            select(MemoryConflict).where(
+                                MemoryConflict.tenant_id == tenant_id,
+                                MemoryConflict.id != conflict_id,
+                                MemoryConflict.review_status != "dismissed",
+                                or_(
+                                    MemoryConflict.new_memory_id.in_(pair_ids),
+                                    MemoryConflict.old_memory_id.in_(pair_ids),
+                                ),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for other_record in others:
+                    if other_record.metadata_ is not None and not isinstance(other_record.metadata_, dict):
+                        raise ConflictReviewConflictError("Conflict provenance is unavailable")
+                    extra = other_record.metadata_ or {}
+                    applied = extra.get("effect_applied") is not False
+                    if (
+                        other_record.review_status == "resolved"
+                        and type(extra.get("review_effect_applied")) is bool
+                    ):
+                        applied = extra["review_effect_applied"]
+                    if applied:
+                        raise ConflictReviewConflictError("Another verdict still holds this pair")
+                # Detection's direction: creation time, then UUID for a tie or
+                # missing time. The triggering id can itself be the older one.
+                if (
+                    left.created_at is not None
+                    and right.created_at is not None
+                    and left.created_at != right.created_at
+                ):
+                    loser, winner = (left, right) if left.created_at < right.created_at else (right, left)
+                else:
+                    loser, winner = (left, right) if str(left.id) < str(right.id) else (right, left)
+                if chosen != "mark_disputed" and winner.status not in live:
+                    raise ConflictReviewConflictError("The winning memory has changed state")
+                if conflict.metadata_ is not None and not isinstance(conflict.metadata_, dict):
+                    raise ConflictReviewConflictError("Conflict provenance is unavailable")
+                metadata = dict(conflict.metadata_ or {})
+                if (
+                    chosen == "no_op"
+                    and loser.status in CONTRADICTED_STATUSES
+                    and (
+                        metadata.get("effect_applied") is False
+                        or (
+                            loser.status_changed_at is not None
+                            and conflict.created_at is not None
+                            and loser.status_changed_at > conflict.created_at
+                        )
+                    )
+                ):
+                    raise ConflictReviewConflictError("The retired memory has changed state")
+                for row in pair:
+                    edge: UUID | None
+                    if chosen == "mark_disputed":
+                        status, edge = "conflicted", None
+                    elif chosen in {"replace", "supersede"}:
+                        status = (
+                            winner.status
+                            if row.id == winner.id
+                            else ("conflicted" if chosen == "replace" else "outdated")
+                        )
+                        edge = loser.id if row.id == winner.id else None
+                    else:
+                        status = "active" if row.status in CONTRADICTED_STATUSES else row.status
+                        edge = None
+                    values: dict[str, Any] = {"status": status, "supersedes_id": edge}
+                    if status != row.status:
+                        values["status_changed_at"] = datetime.now(UTC)
+                    if (status != row.status or status == "conflicted") and (
+                        verification := verification_on_status_change(status)
+                    ) is not None:
+                        values["verification_status"] = verification
+                    changed = await session.execute(
+                        sql_update(Memory)
+                        .where(
+                            Memory.id == row.id,
+                            Memory.tenant_id == tenant_id,
+                            Memory.deleted_at.is_(None),
+                            Memory.status == row.status,
+                            Memory.supersedes_id.is_(None)
+                            if row.supersedes_id is None
+                            else Memory.supersedes_id == row.supersedes_id,
+                        )
+                        .values(**values)
+                    )
+                    if (changed.rowcount or 0) != 1:  # type: ignore[attr-defined]
+                        raise ConflictReviewConflictError("Conflict pair changed during review")
+                # Preserve detector provenance; record the human effect apart.
+                metadata.update(
+                    review_effect_applied=chosen != "no_op",
+                    review_winner_id=str(winner.id),
+                    review_loser_id=str(loser.id),
+                )
+                review_values["metadata_"] = metadata
             stmt = (
                 sql_update(MemoryConflict)
                 .where(
@@ -4216,9 +4499,12 @@ class PostgresService:
                     resolution_note=resolution_note,
                     resolved_by=resolved_by,
                     resolved_at=func.now(),
+                    **review_values,
                 )
             )
             result = await session.execute(stmt)
+            if review_status == "resolved" and not result.rowcount:  # type: ignore[attr-defined]
+                raise ConflictReviewConflictError("Conflict was reviewed concurrently")
             await session.commit()
             # ``rowcount`` lives on CursorResult; the async ``execute`` is typed
             # as Result. Same ignore the sibling CAS updates in this file use.
@@ -4236,6 +4522,17 @@ class PostgresService:
         400 (ValueError) rather than a DB CHECK violation at flush. This records
         the classification only — the memory-row effect (``status`` /
         ``supersedes_id``) is applied separately and is unchanged.
+
+        A pair that already has a pending record, in either direction, gets that
+        record back instead of a second one. Each detection run de-duplicates its
+        own pairs, but the semantic and entity-overlap passes, and detection run
+        for each memory of a pair, all record it again. Review then refuses to
+        resolve any of them while another counts as applied ("Another verdict
+        still holds this pair"). Only a record that agrees on ``effect_applied``
+        absorbs one: a dispute says detection changed nothing, an applied verdict
+        says it did, and dismissal undoes a verdict only when its record says it
+        was applied. A reviewed record absorbs nothing, since detection applying
+        the verdict again is a new decision.
         """
         from common.models.memory_conflict import (
             ACTIONS,
@@ -4261,12 +4558,49 @@ class PostgresService:
             v = payload.get(key)
             return float(v) if v is not None else None
 
+        def _applied(metadata: object) -> bool | None:
+            # Review's reading: no metadata is an applied verdict. Provenance it
+            # cannot read matches nothing.
+            if metadata is not None and not isinstance(metadata, dict):
+                return None
+            return (metadata or {}).get("effect_applied") is not False
+
+        tenant_id = payload["tenant_id"]
+        new_id = UUID(str(payload["new_memory_id"]))
+        old_id = UUID(str(payload["old_memory_id"]))
+        applied = _applied(payload.get("metadata"))
         async with get_session() as session:
+            # Parents first, in the order review and deletion take them. Two
+            # detections recording one pair at once queue here; without it both
+            # read "no record" below and both insert.
+            await session.execute(_ordered_memory_lock_select([new_id, old_id], tenant_id))
+            held = (
+                await session.execute(
+                    select(MemoryConflict)
+                    .where(
+                        MemoryConflict.tenant_id == tenant_id,
+                        MemoryConflict.review_status == "pending",
+                        tuple_(MemoryConflict.new_memory_id, MemoryConflict.old_memory_id).in_(
+                            [(new_id, old_id), (old_id, new_id)]
+                        ),
+                    )
+                    .order_by(MemoryConflict.created_at, MemoryConflict.id)
+                )
+            ).scalars()
+            for existing in held:
+                if applied is not None and _applied(existing.metadata_) == applied:
+                    logger.info(
+                        "memory_conflicts: pair %s/%s is already pending as %s; not recorded again",
+                        new_id,
+                        old_id,
+                        existing.id,
+                    )
+                    return existing
             row = MemoryConflict(
-                tenant_id=payload["tenant_id"],
+                tenant_id=tenant_id,
                 fleet_id=payload.get("fleet_id"),
-                new_memory_id=UUID(str(payload["new_memory_id"])),
-                old_memory_id=UUID(str(payload["old_memory_id"])),
+                new_memory_id=new_id,
+                old_memory_id=old_id,
                 relationship=relationship,
                 relationship_confidence=_conf("relationship_confidence"),
                 diagnosis=diagnosis,
@@ -4563,6 +4897,9 @@ class PostgresService:
                 tenant_id=tenant_id,
                 readable_tenant_ids=readable_tenant_ids,
                 fts_guard=_fts_guard,
+                successor_fts=_successor_fts_clause(
+                    query, ts_query, tenant_id=tenant_id, readable_tenant_ids=readable_tenant_ids
+                ),
                 fleet_ids=fleet_ids,
                 strict_fleet_scoping=strict_fleet_scoping,
                 caller_agent_id=caller_agent_id,
@@ -5329,6 +5666,9 @@ class PostgresService:
             tenant_id=tenant_id,
             readable_tenant_ids=readable_tenant_ids,
             fts_guard=_fts_guard_clause(query, ts_query),
+            successor_fts=_successor_fts_clause(
+                query, ts_query, tenant_id=tenant_id, readable_tenant_ids=readable_tenant_ids
+            ),
             fleet_ids=fleet_ids,
             strict_fleet_scoping=strict_fleet_scoping,
             caller_agent_id=caller_agent_id,
@@ -5397,6 +5737,7 @@ class PostgresService:
         strict_fleet_scoping: bool = False,
         verified_only: bool = False,
         baton_id: str | None = None,
+        query: str | None = None,
     ) -> list[Memory]:
         """Load memories by ID with visibility/fleet/agent filters applied.
 
@@ -5451,15 +5792,35 @@ class PostgresService:
                 stmt = stmt.where(_baton_clause(baton_id))
             if status_filter:
                 stmt = stmt.where(Memory.status == status_filter)
+            elif query and query.strip():
+                # Same rule as the scored path's ``status_superseded`` filter, so
+                # the short-circuit and the fallthrough agree: ``outdated`` is
+                # excluded, and a ``conflicted`` row is kept only when it is a
+                # lexical match for the query AND the row that superseded it is
+                # not. Keeping every conflicted row here (the previous rule,
+                # below) served the stale side of most corrections whenever the
+                # query happened to take this route: a present-state question
+                # names the subject both rows share, so every row is "about the
+                # entity". A query that names the old row specifically (Wayne
+                # #0000 vs a successor about #0704) still gets it.
+                ts_query = func.plainto_tsquery("english", query)
+                stmt = stmt.where(
+                    or_(
+                        Memory.status.notin_(("outdated", "conflicted")),
+                        and_(
+                            Memory.status == "conflicted",
+                            _fts_guard_clause(query, ts_query),
+                            ~_successor_fts_clause(
+                                query, ts_query, tenant_id=tenant_id, readable_tenant_ids=readable_tenant_ids
+                            ),
+                        ),
+                    )
+                )
             else:
-                # ENTITY_LOOKUP path: these memory IDs are already scoped to the
-                # entities the caller's query resolved to — every row here is
-                # "about" the named entity, the entity-graph analogue of the
-                # scored path's exact-lexical-match carve-out. So we keep
-                # ``conflicted`` rows (a competing claim about the very entity
-                # asked for, which the semantic contradiction path routinely
-                # mismarks across distinct ``#NNNN`` siblings) and exclude only
-                # ``outdated`` (definitively retracted). load_and_serialize still
+                # No query text (a core-api older than the query forwarding, or a
+                # caller with none): the previous rule. These ids are scoped to
+                # the entities the query resolved to, so ``conflicted`` rows are
+                # kept and only ``outdated`` is excluded; load_and_serialize still
                 # injects the supersedes successor so both sides remain visible.
                 stmt = stmt.where(Memory.status != "outdated")
             if valid_at:
@@ -5653,7 +6014,18 @@ class PostgresService:
         Default ``False`` preserves the back-compat behaviour for every
         existing caller.
         """
+        from core_storage_api.config import settings as _overlap_settings
+
+        _statement_timeout_ms = _overlap_settings.entity_overlap_statement_timeout_ms
         async with get_session() as session:
+            if _statement_timeout_ms:
+                # SET LOCAL on this transaction, as scored search does, so a
+                # query whose caller has given up stops instead of holding a
+                # read-pool backend. The route maps the cancellation to 504.
+                # See Settings.entity_overlap_statement_timeout_ms.
+                await session.execute(
+                    select(func.set_config("statement_timeout", f"{_statement_timeout_ms}ms", True))
+                )
             # Scope the seed as well as the candidates: a foreign seed must
             # not reveal entity-name overlap or a supersedes chain.
             new_mel = MemoryEntityLink.__table__.alias("new_mel")
@@ -5705,6 +6077,23 @@ class PostgresService:
                 )
                 .where(
                     func.lower(other_ent.c.canonical_name).in_(select(new_entity_names)),
+                    # Where the plan starts rests on this. Without it, finding
+                    # the seed's names meant scanning every tenant's entities
+                    # (no index leads with the name), so on a large table the
+                    # planner walked this tenant's memories and all their links
+                    # instead: on 2026-11-18, 90k memories and 282k links for 31
+                    # matching rows, 23s on the read pool. With it, an index
+                    # leading with tenant_id (ix_entities_tenant_id, or
+                    # uq_entities_tenant_type_name_fleet where 001's is absent)
+                    # finds the names, and the plan starts from them.
+                    #
+                    # It drops no legitimate match: every writer of
+                    # memory_entity_links requires the memory and the entity to
+                    # share a tenant (_owned_link_endpoints, and the
+                    # entity-resolution insert's own tenant predicates), so a
+                    # link that crosses tenants is historical data, and one is
+                    # not a reason to call two memories related.
+                    other_ent.c.tenant_id == tenant_id,
                     Memory.tenant_id == tenant_id,
                     Memory.id != memory_id,
                     Memory.deleted_at.is_(None),
@@ -6760,13 +7149,65 @@ class PostgresService:
         is excluded until someone decides otherwise. Pairs are kept inside one
         fleet (``NULL`` pairs only with ``NULL``) because the nightly run passes
         no fleet and the crystal would otherwise be readable across fleets.
+
+        The batch is capped by ``statement_timeout``
+        (``Settings.near_duplicates_statement_timeout_ms``), so it stops once
+        its caller has given up instead of running on; the route answers 504.
         """
+        from core_storage_api.config import settings as _dedup_settings
+
         async with get_session() as session:
+            if _dedup_settings.near_duplicates_statement_timeout_ms:
+                await session.execute(
+                    select(
+                        func.set_config(
+                            "statement_timeout",
+                            f"{_dedup_settings.near_duplicates_statement_timeout_ms}ms",
+                            True,
+                        )
+                    )
+                )
             cand_scope, params = _scope_sql(tenant_id, fleet_id)
             nb_scope, _ = _scope_sql(tenant_id, fleet_id, table="n")
+            nb_tenant, _ = _scope_sql(tenant_id, None, table="n")
+            fleet_rows_scope, _ = _scope_sql(tenant_id, None, table="s")
             # The threshold applies to each candidate's nearest neighbours,
             # outside the scan: Postgres never pushes a WHERE into a subquery
             # with a LIMIT. See ``_scan_past_other_tenants``.
+            #
+            # The neighbours come from three branches, and each candidate runs
+            # exactly one: each is gated on the candidate alone, so Postgres
+            # checks the gate once per candidate and skips the other two.
+            #
+            # * A fleet of up to ``_DEDUP_EXACT_FLEET_MAX_ROWS`` rows scores the
+            #   whole fleet. ``n.fleet_id = c.fleet_id`` is an index condition
+            #   on ``ix_memories_tenant_fleet``; the ``IS NOT DISTINCT FROM`` it
+            #   replaced was not, and read every live shared row of the tenant
+            #   for each candidate (~0.57s on a 231k-row prod tenant).
+            # * A larger fleet walks ``ix_memories_embedding_hnsw`` nearest
+            #   first. Scoring the whole fleet costs ~10µs a row: 1.15s a
+            #   candidate in a 91k-row prod fleet, so a 500-row batch outran its
+            #   statement timeout and the sweep checked 225 rows a night. Through
+            #   the index the same candidates took 2.5ms and found the same 11
+            #   pairs (2026-12-01). The planner can't tell which fleet a
+            #   candidate is in, so it costs every fleet as an average one (59
+            #   rows) and would pick the fleet index here too. ``n.fleet_id ||
+            #   ''`` keeps that index from serving the match. The scope is the
+            #   tenant alone for the same reason: a caller's fleet is the
+            #   candidate's fleet anyway.
+            # * No fleet: ``n.fleet_id IS NULL``.
+            #
+            # ``large_fleets`` counts each candidate fleet's rows, up to one
+            # past the limit, from ``ix_memories_tenant_fleet``: every row, as
+            # the exact branch reads them, not only the live shared ones.
+            nb_filters = """
+                              AND n.embedding IS NOT NULL
+                              AND n.deleted_at IS NULL
+                              AND n.status = ANY(:live_statuses)
+                              AND n.visibility = ANY(:shared_visibilities)
+                              AND n.id != c.id"""
+            nb_live = nb_scope + nb_filters
+            nb_live_any_fleet = nb_tenant + nb_filters
             await _scan_past_other_tenants(session)
             result = await session.execute(
                 text(f"""
@@ -6781,26 +7222,61 @@ class PostgresService:
                       AND m.last_dedup_checked_at IS NULL
                     ORDER BY m.created_at DESC, m.id DESC
                     LIMIT :batch_size OFFSET :batch_offset
+                ),
+                large_fleets AS (
+                    SELECT f.fleet_id
+                    FROM (SELECT DISTINCT fleet_id FROM candidates WHERE fleet_id IS NOT NULL) f
+                    WHERE (
+                        SELECT count(*)
+                        FROM (
+                            SELECT 1
+                            FROM memories s
+                            WHERE {fleet_rows_scope}
+                              AND s.fleet_id = f.fleet_id
+                            LIMIT :exact_fleet_max_rows + 1
+                        ) fleet_rows
+                    ) > :exact_fleet_max_rows
                 )
                 SELECT c.id AS candidate_id,
                        nb.id AS neighbor_id,
                        nb.similarity AS similarity
                 FROM candidates c
+                LEFT JOIN large_fleets lf ON lf.fleet_id = c.fleet_id
                 LEFT JOIN LATERAL (
                     SELECT nearest.id, nearest.similarity
                     FROM (
-                        SELECT n.id AS id,
-                               1 - (n.embedding <=> c.embedding) AS similarity
-                        FROM memories n
-                        WHERE {nb_scope}
-                          AND n.embedding IS NOT NULL
-                          AND n.deleted_at IS NULL
-                          AND n.status = ANY(:live_statuses)
-                          AND n.visibility = ANY(:shared_visibilities)
-                          AND n.fleet_id IS NOT DISTINCT FROM c.fleet_id
-                          AND n.id != c.id
-                        ORDER BY n.embedding <=> c.embedding
-                        LIMIT :k
+                        (
+                            SELECT n.id AS id,
+                                   1 - (n.embedding <=> c.embedding) AS similarity
+                            FROM memories n
+                            WHERE {nb_live}
+                              AND lf.fleet_id IS NULL
+                              AND n.fleet_id = c.fleet_id
+                            ORDER BY n.embedding <=> c.embedding
+                            LIMIT :k
+                        )
+                        UNION ALL
+                        (
+                            SELECT n.id AS id,
+                                   1 - (n.embedding <=> c.embedding) AS similarity
+                            FROM memories n
+                            WHERE {nb_live_any_fleet}
+                              AND lf.fleet_id IS NOT NULL
+                              AND (n.fleet_id || '') = c.fleet_id
+                            ORDER BY n.embedding <=> c.embedding
+                            LIMIT :k
+                        )
+                        UNION ALL
+                        (
+                            SELECT n.id AS id,
+                                   1 - (n.embedding <=> c.embedding) AS similarity
+                            FROM memories n
+                            WHERE {nb_live}
+                              AND c.fleet_id IS NULL
+                              AND n.fleet_id IS NULL
+                            ORDER BY n.embedding <=> c.embedding
+                            LIMIT :k
+                        )
                     ) nearest
                     WHERE nearest.similarity >= :threshold
                 ) nb ON TRUE
@@ -6812,6 +7288,7 @@ class PostgresService:
                     "batch_offset": offset,
                     "threshold": threshold,
                     "k": neighbor_limit,
+                    "exact_fleet_max_rows": _DEDUP_EXACT_FLEET_MAX_ROWS,
                     "live_statuses": list(LIVE_MEMORY_STATUSES),
                     "shared_visibilities": list(_CRYSTALLIZER_SHARED_VISIBILITIES),
                 },
@@ -7233,6 +7710,19 @@ class PostgresService:
     #: within seconds, so a day of history is far more than dedupe needs.
     USAGE_BATCH_RETENTION_HOURS = 24
 
+    @staticmethod
+    def _in_key_order(rows: list[dict], dims: tuple[str, ...]) -> list[dict]:
+        """A flush's rows in their unique key's order, the same for every writer.
+
+        Several instances flush a tenant's same minute rows at once, and an
+        upserted row stays locked until its flush commits. Each in its own
+        order, two flushes could each wait on a row the other held, and
+        Postgres failed one with "deadlock detected" (prod, 2026-11).
+        ``astimezone(UTC)`` compares the instant asyncpg sends, whether
+        ``minute`` is naive or not.
+        """
+        return sorted(rows, key=lambda r: (r["minute"].astimezone(UTC), *(r[d] for d in dims)))
+
     async def usage_flush(
         self, tenant_id: str, batch_id: UUID, llm_rows: list[dict], value_rows: list[dict]
     ) -> bool:
@@ -7272,7 +7762,9 @@ class PostgresService:
                 return False
             # Every column named, none taken from the caller's keys: the row
             # dimensions are inserted, and only the counts are ever updated.
-            for r in llm_rows:
+            for r in self._in_key_order(
+                llm_rows, ("agent_id", "fleet_id", "operation", "kind", "provider", "model")
+            ):
                 llm = pg_insert(LlmUsageMinute).values(
                     minute=r["minute"],
                     tenant_id=tenant_id,
@@ -7310,7 +7802,7 @@ class PostgresService:
                         },
                     )
                 )
-            for r in value_rows:
+            for r in self._in_key_order(value_rows, ("agent_id", "fleet_id", "operation", "metric")):
                 val = pg_insert(ValueUsageMinute).values(
                     minute=r["minute"],
                     tenant_id=tenant_id,
@@ -8153,17 +8645,22 @@ class PostgresService:
             return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
     async def baton_recipients_for_baton(self, tenant_id: str, baton_id: str) -> list[dict]:
-        """Every receiver row of one baton, by agent: what the bus's status read merges in."""
+        """Every receiver row of one baton, by agent: what the bus's status read merges in.
+
+        ``from_agent`` lets core-api check that a writer tagging a memory with
+        this baton is its sender or one of its receivers.
+        """
         r = BatonRecipient
         async with get_read_session() as session:
             rows = await session.execute(
-                select(r.agent_id, r.state, r.accepted_at, r.accepted_via)
+                select(r.agent_id, r.from_agent, r.state, r.accepted_at, r.accepted_via)
                 .where(r.tenant_id == tenant_id, r.baton_id == UUID(baton_id))
                 .order_by(r.agent_id)
             )
             return [
                 {
                     "agent_id": row.agent_id,
+                    "from_agent": row.from_agent,
                     "state": row.state,
                     "accepted_at": _iso(row.accepted_at),
                     "accepted_via": row.accepted_via,
@@ -9575,6 +10072,8 @@ class PostgresService:
         caller_tenant_id: str | None = None,
         fleet_id: str | None = None,
         include_scope_agent: bool = False,
+        window: int | None = None,
+        newer_than: datetime | None = None,
     ) -> dict:
         """Cheap change-detector for the field layout cache.
 
@@ -9585,6 +10084,13 @@ class PostgresService:
         a delete, a status flip or an edit moves at least one of the four, so
         core-api can serve a cached layout while all four hold. Recall
         counters are not tracked here; the cache TTL bounds their age.
+
+        ``window`` reads only the newest that many rows, newest first as the
+        field page reads them, and adds ``more``: whether rows lie past them.
+        A field never shows more than its window, so an edit past it need not
+        move the four, and the read costs the same for a tenant of any size.
+        Without one, every row is read. ``newer_than`` adds ``newer``: the
+        embedded rows written after it, within the window.
         """
         filters = self._field_scope_filters(
             tenant_id=tenant_id,
@@ -9615,14 +10121,41 @@ class PostgresService:
                 )
             ),
         )
-        stmt = select(
-            func.count(),
-            func.count().filter(Memory.embedding.isnot(None)),
-            func.max(
-                func.greatest(Memory.created_at, func.coalesce(Memory.status_changed_at, Memory.created_at))
-            ),
-            func.sum(func.hashtextextended(shown, literal_column("0"))),
-        ).where(*filters)
+        per_row = (
+            Memory.embedding.isnot(None).label("embedded"),
+            Memory.created_at.label("created_at"),
+            func.greatest(
+                Memory.created_at, func.coalesce(Memory.status_changed_at, Memory.created_at)
+            ).label("changed_at"),
+            func.hashtextextended(shown, literal_column("0")).label("shown"),
+        )
+        inside: ColumnElement[bool]
+        if window is None:
+            rows = select(*per_row).where(*filters).subquery()
+            inside = true()
+        else:
+            # One row past the window says whether more lie beyond it. The scan
+            # stops there: ``ix_memories_tenant_created_active`` holds this order.
+            newest_first = (Memory.created_at.desc(), Memory.id.desc())
+            rows = (
+                select(*per_row, func.row_number().over(order_by=newest_first).label("n"))
+                .where(*filters)
+                .order_by(*newest_first)
+                .limit(window + 1)
+                .subquery()
+            )
+            inside = rows.c.n <= window
+        measures: list[ColumnElement[Any]] = [
+            func.count().filter(inside),
+            func.count().filter(inside, rows.c.embedded),
+            func.max(rows.c.changed_at).filter(inside),
+            func.sum(rows.c.shown).filter(inside),
+        ]
+        if window is not None:
+            measures.append(func.count() > window)
+        if newer_than is not None:
+            measures.append(func.count().filter(inside, rows.c.embedded, rows.c.created_at > newer_than))
+        stmt = select(*measures)
         from core_storage_api.config import settings as _field_settings
 
         async with get_read_session() as session:
@@ -9633,13 +10166,18 @@ class PostgresService:
                     )
                 )
             )
-            count, embedded, newest, revision = (await session.execute(stmt)).one()
-        return {
+            count, embedded, newest, revision, *asked = (await session.execute(stmt)).one()
+        signature: dict = {
             "count": int(count or 0),
             "embedded": int(embedded or 0),
             "newest": newest.isoformat() if newest else None,
             "revision": str(revision) if revision is not None else None,
         }
+        if window is not None:
+            signature["more"] = bool(asked.pop(0))
+        if newer_than is not None:
+            signature["newer"] = int(asked.pop(0) or 0)
+        return signature
 
     async def memory_field_page(
         self,
@@ -9652,6 +10190,8 @@ class PostgresService:
         limit: int = 2000,
         cursor_ts: datetime | None = None,
         cursor_id: UUID | None = None,
+        model_version: str | None = None,
+        embeddings: str = "all",
     ) -> dict:
         """One keyset page (newest first) of compact rows for the field layout.
 
@@ -9663,7 +10203,17 @@ class PostgresService:
         carries id/label/type for the entities linked from this page.
         ``next_cursor`` is ``{ts, id}`` of the last row when a further page may
         exist, else null.
+
+        With ``model_version``, each row also carries its saved position under
+        that version (``x``, ``y``, ``cluster``; null when it has none) and its
+        ``row_version``, which a position computed from this read must name
+        when it is saved (``projection_positions_save``). ``embeddings`` picks
+        which rows ship their vector: ``all`` (the default), ``unplaced`` (only
+        rows with no position under ``model_version``, the ones a reader still
+        has to place) or ``none``.
         """
+        if embeddings not in FIELD_PAGE_EMBEDDINGS:
+            raise ValueError(f"embeddings must be one of {sorted(FIELD_PAGE_EMBEDDINGS)}")
         filters = self._field_scope_filters(
             tenant_id=tenant_id,
             caller_agent_id=caller_agent_id,
@@ -9673,31 +10223,54 @@ class PostgresService:
         )
         if cursor_ts is not None and cursor_id is not None:
             filters.append(tuple_(Memory.created_at, Memory.id) < tuple_(cursor_ts, cursor_id))  # type: ignore[arg-type]
-        stmt = (
-            select(
-                Memory.id,
-                Memory.agent_id,
-                Memory.fleet_id,
-                Memory.memory_type,
-                Memory.weight,
-                Memory.title,
-                func.substr(Memory.content, 1, 240).label("preview"),
-                func.char_length(Memory.content).label("content_chars"),
-                Memory.created_at,
-                Memory.recall_count,
-                Memory.last_recalled_at,
-                Memory.status,
-                Memory.visibility,
-                Memory.supersedes_id,
-                Memory.embedding,
+        columns: list[Any] = [
+            Memory.id,
+            Memory.agent_id,
+            Memory.fleet_id,
+            Memory.memory_type,
+            Memory.weight,
+            Memory.title,
+            func.substr(Memory.content, 1, 240).label("preview"),
+            func.char_length(Memory.content).label("content_chars"),
+            Memory.created_at,
+            Memory.recall_count,
+            Memory.last_recalled_at,
+            Memory.status,
+            Memory.visibility,
+            Memory.supersedes_id,
+        ]
+        if embeddings == "all":
+            columns.append(Memory.embedding)
+        if model_version is not None:
+            columns += [MemoryProjection.x, MemoryProjection.y, MemoryProjection.cluster, _MEMORY_ROW_VERSION]
+        stmt = select(*columns).where(*filters)
+        if model_version is not None:
+            stmt = stmt.outerjoin(
+                MemoryProjection,
+                and_(
+                    MemoryProjection.tenant_id == tenant_id,
+                    MemoryProjection.memory_id == Memory.id,
+                    MemoryProjection.model_version == model_version,
+                ),
             )
-            .where(*filters)
-            .order_by(Memory.created_at.desc(), Memory.id.desc())
-            .limit(limit)
-        )
+        stmt = stmt.order_by(Memory.created_at.desc(), Memory.id.desc()).limit(limit)
         async with get_read_session() as session:
             rows = (await session.execute(stmt)).all()
             ids = [r.id for r in rows]
+            vectors: dict[UUID, Any] = {}
+            if embeddings == "all":
+                vectors = {r.id: r.embedding for r in rows}
+            elif embeddings == "unplaced":
+                # Only the rows the reader still has to place, in a second
+                # statement so a placed row's vector never leaves the database.
+                unplaced = [r.id for r in rows if model_version is None or r.x is None]
+                if unplaced:
+                    found = await session.execute(
+                        select(Memory.id, Memory.embedding).where(
+                            Memory.tenant_id == tenant_id, Memory.id.in_(unplaced)
+                        )
+                    )
+                    vectors = dict(found.tuples().all())
             links: dict[UUID, list[str]] = defaultdict(list)
             entities: dict[str, dict] = {}
             if ids:
@@ -9727,31 +10300,257 @@ class PostgresService:
                     entities.setdefault(eid, {"id": eid, "label": name, "type": etype})
         out_rows = []
         for r in rows:
-            out_rows.append(
-                {
-                    "id": str(r.id),
-                    "agent_id": r.agent_id,
-                    "fleet_id": r.fleet_id,
-                    "memory_type": r.memory_type,
-                    "weight": r.weight,
-                    "title": r.title,
-                    "preview": r.preview or "",
-                    "content_chars": int(r.content_chars or 0),
-                    "created_at": r.created_at.isoformat() if r.created_at else None,
-                    "recall_count": r.recall_count or 0,
-                    "last_recalled_at": r.last_recalled_at.isoformat() if r.last_recalled_at else None,
-                    "status": r.status,
-                    "visibility": r.visibility,
-                    "supersedes_id": str(r.supersedes_id) if r.supersedes_id else None,
-                    "entity_ids": links.get(r.id, []),
-                    "embedding_b64": _encode_embedding_f32(r.embedding),
-                }
-            )
+            out = {
+                "id": str(r.id),
+                "agent_id": r.agent_id,
+                "fleet_id": r.fleet_id,
+                "memory_type": r.memory_type,
+                "weight": r.weight,
+                "title": r.title,
+                "preview": r.preview or "",
+                "content_chars": int(r.content_chars or 0),
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "recall_count": r.recall_count or 0,
+                "last_recalled_at": r.last_recalled_at.isoformat() if r.last_recalled_at else None,
+                "status": r.status,
+                "visibility": r.visibility,
+                "supersedes_id": str(r.supersedes_id) if r.supersedes_id else None,
+                "entity_ids": links.get(r.id, []),
+                "embedding_b64": _encode_embedding_f32(vectors.get(r.id)),
+            }
+            if model_version is not None:
+                out["x"] = r.x
+                out["y"] = r.y
+                out["cluster"] = r.cluster
+                out["row_version"] = r.row_version
+            out_rows.append(out)
         next_cursor = None
         if len(rows) == limit and rows:
             last = rows[-1]
             next_cursor = {"ts": last.created_at.isoformat(), "id": str(last.id)}
         return {"rows": out_rows, "entities": list(entities.values()), "next_cursor": next_cursor}
+
+    # ------------------------------------------------------------------
+    # Saved field layouts (``common/models/memory_projection.py``)
+    # ------------------------------------------------------------------
+
+    async def projection_claim(self, *, tenant_id: str, claim_token: str, lease_seconds: int) -> dict:
+        """Claim the tenant's next field-layout fit for ``lease_seconds``.
+
+        A compare-and-set on the tenant's ``projection_models`` row, created by
+        the first claim. It succeeds when no claim is live, when the live one
+        has passed its lease (its holder died mid-fit), or when ``claim_token``
+        is the holder's own: the storage client retries on a timeout, and a
+        claim that landed but lost its response must not read as a rival's.
+        Returns ``{claimed, model_version, fitted_at}``, the last two naming the
+        model saved so far.
+        """
+        expires = func.now() + timedelta(seconds=lease_seconds)
+        stmt = (
+            pg_insert(ProjectionModel)
+            .values(tenant_id=tenant_id, claim_token=claim_token, claim_expires_at=expires)
+            .on_conflict_do_update(
+                index_elements=[ProjectionModel.tenant_id],
+                set_={"claim_token": claim_token, "claim_expires_at": expires},
+                where=or_(
+                    ProjectionModel.claim_token.is_(None),
+                    ProjectionModel.claim_expires_at < func.now(),
+                    ProjectionModel.claim_token == claim_token,
+                ),
+            )
+            .returning(ProjectionModel.tenant_id)
+        )
+        async with get_session() as session:
+            claimed = (await session.execute(stmt)).first() is not None
+            saved = (
+                await session.execute(
+                    select(ProjectionModel.model_version, ProjectionModel.fitted_at).where(
+                        ProjectionModel.tenant_id == tenant_id
+                    )
+                )
+            ).first()
+        return {
+            "claimed": claimed,
+            "model_version": saved.model_version if saved else None,
+            "fitted_at": saved.fitted_at.isoformat() if saved and saved.fitted_at else None,
+        }
+
+    async def projection_release(self, *, tenant_id: str, claim_token: str) -> bool:
+        """Give up a claim without saving a model (the fit failed). Only the
+        holder's token releases it; returns whether it did."""
+        async with get_session() as session:
+            result = await session.execute(
+                sql_update(ProjectionModel)
+                .where(ProjectionModel.tenant_id == tenant_id, ProjectionModel.claim_token == claim_token)
+                .values(claim_token=None, claim_expires_at=None)
+            )
+            return (result.rowcount or 0) > 0  # type: ignore[attr-defined]
+
+    async def projection_model_get(self, *, tenant_id: str) -> dict:
+        """The tenant's saved model, with ``fitting`` true while a claim is
+        live. Every model field is null for a tenant never fitted."""
+        fitting = and_(ProjectionModel.claim_token.isnot(None), ProjectionModel.claim_expires_at > func.now())
+        async with get_read_session() as session:
+            row = (
+                await session.execute(
+                    select(
+                        ProjectionModel.model_version,
+                        ProjectionModel.kind,
+                        ProjectionModel.dim,
+                        ProjectionModel.n_fit,
+                        ProjectionModel.params,
+                        ProjectionModel.fitted_at,
+                        fitting.label("fitting"),
+                    ).where(ProjectionModel.tenant_id == tenant_id)
+                )
+            ).first()
+        return {
+            "tenant_id": tenant_id,
+            "model_version": row.model_version if row else None,
+            "kind": row.kind if row else None,
+            "dim": row.dim if row else None,
+            "n_fit": row.n_fit if row else None,
+            "params_b64": base64.b64encode(row.params).decode("ascii") if row and row.params else None,
+            "fitted_at": row.fitted_at.isoformat() if row and row.fitted_at else None,
+            "fitting": bool(row.fitting) if row else False,
+        }
+
+    async def projection_model_save(
+        self,
+        *,
+        tenant_id: str,
+        claim_token: str,
+        model_version: str,
+        kind: str,
+        dim: int,
+        n_fit: int,
+        params: bytes,
+    ) -> bool:
+        """Save a fit, if ``claim_token`` holds the tenant's live claim.
+
+        Clears the claim in the same statement, and deletes every position
+        saved under another version: those were computed by a model no reader
+        will ask for again. Returns False, saving nothing, when the claim was
+        never this token's, has expired or has moved on.
+        """
+        async with get_session() as session:
+            result = await session.execute(
+                sql_update(ProjectionModel)
+                .where(
+                    ProjectionModel.tenant_id == tenant_id,
+                    ProjectionModel.claim_token == claim_token,
+                    ProjectionModel.claim_expires_at > func.now(),
+                )
+                .values(
+                    model_version=model_version,
+                    kind=kind,
+                    dim=dim,
+                    n_fit=n_fit,
+                    params=params,
+                    fitted_at=func.now(),
+                    claim_token=None,
+                    claim_expires_at=None,
+                )
+            )
+            if not result.rowcount:  # type: ignore[attr-defined]
+                return False
+            await session.execute(
+                delete(MemoryProjection).where(
+                    MemoryProjection.tenant_id == tenant_id, MemoryProjection.model_version != model_version
+                )
+            )
+            return True
+
+    async def projection_positions_save(
+        self,
+        *,
+        tenant_id: str,
+        model_version: str,
+        items: list[dict],
+        claim_token: str | None = None,
+    ) -> int | None:
+        """Upsert positions under ``model_version`` for the tenant's live memories.
+
+        ``model_version`` must be the tenant's saved model, or ``claim_token``
+        must hold the live claim (a fit writing the version it is about to
+        save); otherwise nothing is saved and this returns None. The model row
+        is share-locked, so a model save cannot land in between: a position
+        either lands first and is deleted with its version by that save, or
+        sees the new version and is refused. Nothing is left that no reader
+        will ask for.
+
+        ``items`` are ``{memory_id: UUID, x, y, cluster, row_version}``, where
+        ``row_version`` is what the field page returned for the memory when
+        the position was computed. An item is skipped, not an error, when its
+        memory is no longer a live memory of ``tenant_id`` (deleted while the
+        position was computed) or its row has changed since: the embedding may
+        have, and ``_drop_projections`` only deletes positions that already
+        exist. The memory rows are share-locked, so neither can change between
+        the check and the insert. A repeated id keeps its last position.
+        Returns how many were saved.
+        """
+        latest = {item["memory_id"]: item for item in items}
+        holds_claim = (
+            and_(ProjectionModel.claim_token == claim_token, ProjectionModel.claim_expires_at > func.now())
+            if claim_token is not None
+            else false()
+        )
+        async with get_session() as session:
+            model = (
+                await session.execute(
+                    select(ProjectionModel.model_version, holds_claim.label("holds_claim"))
+                    .where(ProjectionModel.tenant_id == tenant_id)
+                    .with_for_update(read=True)
+                )
+            ).first()
+            if model is None or not (model.model_version == model_version or model.holds_claim):
+                return None
+            current: dict[UUID, str] = dict(
+                (
+                    await session.execute(
+                        select(Memory.id, _MEMORY_ROW_VERSION)
+                        .where(
+                            Memory.tenant_id == tenant_id,
+                            Memory.id.in_(list(latest)),
+                            Memory.deleted_at.is_(None),
+                        )
+                        .with_for_update(read=True)
+                    )
+                )
+                .tuples()
+                .all()
+            )
+            rows = [
+                {
+                    "tenant_id": tenant_id,
+                    "memory_id": memory_id,
+                    "model_version": model_version,
+                    "x": item["x"],
+                    "y": item["y"],
+                    "cluster": item["cluster"],
+                }
+                for memory_id, item in latest.items()
+                if current.get(memory_id) == item["row_version"]
+            ]
+            if not rows:
+                return 0
+            stmt = pg_insert(MemoryProjection).values(rows)
+            await session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[
+                        MemoryProjection.tenant_id,
+                        MemoryProjection.memory_id,
+                        MemoryProjection.model_version,
+                    ],
+                    set_={
+                        "x": stmt.excluded.x,
+                        "y": stmt.excluded.y,
+                        "cluster": stmt.excluded.cluster,
+                        "placed_at": func.now(),
+                    },
+                )
+            )
+            return len(rows)
 
     async def memory_stats_breakdown(
         self,
@@ -11004,6 +11803,10 @@ class PostgresService:
             for key, value in data.items():
                 if key in _ENTITY_UPDATABLE_FIELDS:
                     setattr(entity, key, value)
+            # A new name, type or name embedding can make a duplicate of an
+            # entity the nightly merge has checked, so it checks it again.
+            if data.keys() & {"canonical_name", "entity_type", "name_embedding"}:
+                entity.dedup_checked_at = None
             await session.flush()
             return entity
 
@@ -11383,6 +12186,7 @@ class PostgresService:
         caller_agent_id: str | None = None,
         caller_tenant_id: str | None = None,
         caller_fleet_ids: Sequence[str] | None = None,
+        limit: int | None = None,
     ) -> tuple[list[Entity], list[Relation], bool]:
         """Return a tenant's entities and relations (optionally by fleet), and whether
         either was cut short.
@@ -11402,7 +12206,12 @@ class PostgresService:
         relations among them, come back and the third value is ``True``. The edge
         filter runs in SQL, so the relation cap counts only edges between kept
         nodes; the node ids travel as one array parameter, however many there are.
+
+        ``limit`` lowers the entity cap for one read and never raises it, so a
+        caller drawing fifty nodes does not load ten thousand. Past it the newest
+        come back and the third value is ``True``, as past the cap.
         """
+        entity_cap = GRAPH_MAX_ENTITIES if limit is None else min(limit, GRAPH_MAX_ENTITIES)
         async with get_session() as session:
             entity_stmt = (
                 select(Entity)
@@ -11427,10 +12236,10 @@ class PostgresService:
             else:
                 entity_stmt = entity_stmt.where(_entity_visible_to_tenant(tenant_id))
             entity_stmt = entity_stmt.order_by(Entity.created_at.desc(), Entity.id)
-            entity_stmt = entity_stmt.limit(GRAPH_MAX_ENTITIES + 1)
+            entity_stmt = entity_stmt.limit(entity_cap + 1)
             entities = list((await session.execute(entity_stmt)).scalars().all())
-            truncated = len(entities) > GRAPH_MAX_ENTITIES
-            entities = entities[:GRAPH_MAX_ENTITIES]
+            truncated = len(entities) > entity_cap
+            entities = entities[:entity_cap]
 
             node_ids = bindparam(
                 "node_ids", [e.id for e in entities], type_=postgresql.ARRAY(postgresql.UUID(as_uuid=True))
@@ -12278,13 +13087,16 @@ class PostgresService:
         Returns ``{merge_count, clusters, cluster_errors, merged_entity_ids}``
         mirroring the step's ``StepResult.detail``. Reproduces the "all clusters
         failed → error" branch as ``{"error": ...}`` in the dict (the caller
-        maps it to a FAILED StepResult)."""
+        maps it to a FAILED StepResult). Every answer also carries ``checked``,
+        how many unchecked entities the batch took and stamped; fewer than
+        ``batch_size`` means none are left."""
         fleet_clause = ""
         params: dict = {
             "tenant_id": tenant_id,
             "threshold": threshold,
             "batch_size": batch_size,
             "candidate_limit": candidate_limit,
+            "exact_group_max_rows": _ENTITY_DEDUP_EXACT_GROUP_MAX_ROWS,
         }
         if fleet_id is not None:
             fleet_clause = "AND fleet_id = :fleet_id"
@@ -12296,34 +13108,95 @@ class PostgresService:
         # fleet, so without this its run merged entities of different fleets.
         # Union-find joins only these pairs, so every cluster is one fleet's. A
         # run given a fleet filters the batch, and the pairs follow it.
+        #
+        # The batch is the tenant's unchecked entities, stamped below, so each
+        # run starts past the last (migration 082). It was the first
+        # ``batch_size`` by ``id``, the same ones every night: 100 of one prod
+        # tenant's 409,694 entities.
+        #
+        # Each entity looks at its nearest neighbours of any id. With
+        # ``e.id > b.id`` a pair was found only from its lower-id side, so an
+        # entity checked on an earlier night would never meet a duplicate
+        # written since. Union-find takes a pair found from both sides once.
+        #
+        # Each entity runs one of two branches, gated on the entity alone:
+        #
+        # * Up to ``_ENTITY_DEDUP_EXACT_GROUP_MAX_ROWS`` entities of its type in
+        #   the tenant: score them all, through the ``(tenant_id,
+        #   entity_type)`` prefix of ``uq_entities_tenant_type_name_fleet``.
+        # * More: walk ``ix_entities_name_embedding_hnsw`` nearest first.
+        #   Scoring every entity of the type took 587ms an entity in prod
+        #   (~87k rows each, 2026-12-01); the walk took ~12ms. Of the exact
+        #   scan's 57 pairs it found 54, plus 2 the exact scan did not return:
+        #   entities with more than ``candidate_limit`` neighbours above the
+        #   threshold, ranked differently. The planner costs each lookup at
+        #   about one row, so it takes any btree that can match: ``|| ''``
+        #   keeps the tenant and type out of every btree, and sequential scans
+        #   are off for this statement, the one other path.
+        #
+        # ``large_types`` counts each batch type's entities in the tenant, up
+        # to one past the limit, from the unique index.
         pair_sql = text(f"""
             WITH batch AS (
                 SELECT id, canonical_name, entity_type, fleet_id, name_embedding
                 FROM entities
                 WHERE tenant_id = :tenant_id
                   AND name_embedding IS NOT NULL
+                  AND dedup_checked_at IS NULL
                   {fleet_clause}
                 ORDER BY id
                 LIMIT :batch_size
+            ),
+            large_types AS (
+                SELECT t.entity_type
+                FROM (SELECT DISTINCT entity_type FROM batch) t
+                WHERE (
+                    SELECT count(*)
+                    FROM (
+                        SELECT 1
+                        FROM entities s
+                        WHERE s.tenant_id = :tenant_id
+                          AND s.entity_type = t.entity_type
+                        LIMIT :exact_group_max_rows + 1
+                    ) type_rows
+                ) > :exact_group_max_rows
             )
             SELECT b.id AS id_a, nb.id AS id_b,
                    b.canonical_name AS name_a, nb.canonical_name AS name_b,
                    b.entity_type,
                    nb.sim
             FROM batch b
-            JOIN LATERAL (
+            LEFT JOIN large_types lt ON lt.entity_type = b.entity_type
+            LEFT JOIN LATERAL (
                 SELECT nearest.id, nearest.canonical_name, nearest.sim
                 FROM (
-                    SELECT e.id, e.canonical_name,
-                           1 - (e.name_embedding <=> b.name_embedding) AS sim
-                    FROM entities e
-                    WHERE e.tenant_id = :tenant_id
-                      AND e.name_embedding IS NOT NULL
-                      AND e.id > b.id
-                      AND e.entity_type = b.entity_type
-                      AND e.fleet_id IS NOT DISTINCT FROM b.fleet_id
-                    ORDER BY e.name_embedding <=> b.name_embedding
-                    LIMIT :candidate_limit
+                    (
+                        SELECT e.id, e.canonical_name,
+                               1 - (e.name_embedding <=> b.name_embedding) AS sim
+                        FROM entities e
+                        WHERE e.tenant_id = :tenant_id
+                          AND e.entity_type = b.entity_type
+                          AND lt.entity_type IS NULL
+                          AND e.name_embedding IS NOT NULL
+                          AND e.id != b.id
+                          AND e.fleet_id IS NOT DISTINCT FROM b.fleet_id
+                        ORDER BY e.name_embedding <=> b.name_embedding
+                        LIMIT :candidate_limit
+                    )
+                    UNION ALL
+                    (
+                        SELECT e.id, e.canonical_name,
+                               1 - (e.name_embedding <=> b.name_embedding) AS sim
+                        FROM entities e
+                        WHERE (e.tenant_id || '') = :tenant_id
+                          AND (e.entity_type || '') = b.entity_type
+                          AND lt.entity_type IS NOT NULL
+                          AND e.name_embedding IS NOT NULL
+                          AND e.id != b.id
+                          AND e.fleet_id IS NOT DISTINCT FROM b.fleet_id
+                        ORDER BY e.name_embedding <=> b.name_embedding
+                        LIMIT :candidate_limit
+                    )
                 ) nearest
                 WHERE nearest.sim >= :threshold
             ) nb ON true
@@ -12334,7 +13207,28 @@ class PostgresService:
             # the scan: Postgres never pushes a WHERE into a subquery with a
             # LIMIT. See ``_scan_past_other_tenants``.
             await _scan_past_other_tenants(session)
+            await session.execute(select(func.set_config("enable_seqscan", "off", True)))
             rows = (await session.execute(pair_sql, params)).all()
+            await session.execute(select(func.set_config("enable_seqscan", "on", True)))
+            # Every batch entity yields a row, with NULLs when nothing is near
+            # enough; these are the rows to stamp checked.
+            batch_ids = {r.id_a for r in rows}
+            rows = [r for r in rows if r.id_b is not None]
+
+            async def mark_checked() -> None:
+                # The whole batch, a cluster whose merge failed included: its
+                # pair is found again from the other side while that side is
+                # unchecked, and a cluster that fails every time would
+                # otherwise hold the sweep on one batch. A merged duplicate is
+                # gone and matches nothing.
+                if batch_ids:
+                    await session.execute(
+                        sql_update(Entity)
+                        .where(Entity.tenant_id == tenant_id, Entity.id.in_(batch_ids))
+                        .values(dedup_checked_at=func.now())
+                        .execution_options(synchronize_session=False)
+                    )
+
             # Similarity alone is not identity: 'CAURA-712' / 'CAURA-713',
             # 'v1.0.2' / 'v1.0.3' and 'acme (ohio)' / 'acme (delaware)' embed
             # near-identically. The extraction worker refuses those merges
@@ -12346,16 +13240,19 @@ class PostgresService:
                 names[r.id_b] = r.name_b
             rows = [r for r in rows if same_identifier_signature(r.name_a, r.name_b)]
             if not rows:
+                await mark_checked()
                 # ``skipped`` lets the core-api step reproduce the source's
                 # early ``StepResult(SKIPPED)`` ONLY for the no-pairs case
                 # (the source returns SUCCESS(0) when pairs exist but nothing
-                # merges).
+                # merges). ``checked`` is how many entities this batch took;
+                # fewer than ``batch_size`` means the tenant has none left.
                 return {
                     "skipped": True,
                     "merge_count": 0,
                     "clusters": 0,
                     "cluster_errors": 0,
                     "merged_entity_ids": [],
+                    "checked": len(batch_ids),
                 }
 
             # ── union-find clustering ──────────────────────────────────
@@ -12410,10 +13307,12 @@ class PostgresService:
                 if actual_merges > 0:
                     clusters_processed += 1
 
+            await mark_checked()
             if clusters_processed == 0 and cluster_errors > 0:
                 return {
                     "error": "all clusters failed to merge",
                     "cluster_errors": cluster_errors,
+                    "checked": len(batch_ids),
                 }
 
             return {
@@ -12421,6 +13320,7 @@ class PostgresService:
                 "clusters": clusters_processed,
                 "cluster_errors": cluster_errors,
                 "merged_entity_ids": [str(eid) for eid in merged_ids],
+                "checked": len(batch_ids),
             }
 
     async def _entity_merge_cluster(
@@ -13484,6 +14384,8 @@ class PostgresService:
         system: bool = False,
         force: bool = False,
         expected_status: Sequence[str | None] | None = None,
+        expected_content_hash: str | None = None,
+        expected_updated_at: str | None = None,
         session: AsyncSession | None = None,
     ) -> Document:
         """INSERT ... ON CONFLICT DO UPDATE. Returns the upserted Document.
@@ -13512,6 +14414,8 @@ class PostgresService:
         status another writer set in between was silently replaced. The check
         is the write's own ``WHERE``, so nothing lands between them; a miss
         raises ``DocumentStatusChangedError`` and writes nothing.
+        Review writes may also bind the stored content hash and row timestamp;
+        these predicates require an existing document and share the UPDATE.
         """
         if collection.startswith("_") and not system:
             raise ValueError(f"Collection '{collection}' is system-managed; use the dedicated endpoint.")
@@ -13527,6 +14431,8 @@ class PostgresService:
                     system=system,
                     force=force,
                     expected_status=expected_status,
+                    expected_content_hash=expected_content_hash,
+                    expected_updated_at=expected_updated_at,
                     session=own,
                 )
         if not force:
@@ -13543,8 +14449,24 @@ class PostgresService:
         }
         allowed = [status for status in expected_status or () if status is not None]
         status_matches = Document.data["status"].astext.in_(allowed)
+        predicates = [status_matches] if expected_status is not None else []
+        if expected_content_hash is not None:
+            if not isinstance(expected_content_hash, str) or not expected_content_hash:
+                raise ValueError("expected_content_hash must be a non-empty string")
+            predicates.append(Document.data["content_hash"].astext == expected_content_hash)
+        if expected_updated_at is not None:
+            if not isinstance(expected_updated_at, str):
+                raise ValueError("expected_updated_at must be an ISO timestamp")
+            reviewed_at = datetime.fromisoformat(expected_updated_at)
+            if reviewed_at.tzinfo is None:
+                raise ValueError("expected_updated_at must include a timezone")
+            predicates.append(Document.updated_at == reviewed_at)
         stmt: Any
-        if expected_status is not None and None not in expected_status:
+        if (
+            expected_content_hash is not None
+            or expected_updated_at is not None
+            or (expected_status is not None and None not in expected_status)
+        ):
             # The document has to exist, so an upsert, which would insert it,
             # is the wrong statement.
             stmt = (
@@ -13553,7 +14475,7 @@ class PostgresService:
                     Document.tenant_id == tenant_id,
                     Document.collection == collection,
                     Document.doc_id == doc_id,
-                    status_matches,
+                    *predicates,
                 )
                 .values(**new_values)
                 .returning(Document)
@@ -16687,17 +17609,29 @@ class PostgresService:
         This is intentionally an aggregate rather than a capped row listing: a
         large fanout must not push an early failure out of the response and turn
         a partial outage into a green deployment probe.
+
+        ``failure_reasons`` counts each action's failures by the reason the op
+        named (``stats.reason``, from ``PermanentOpError(reason=...)``), so a
+        deployment probe can tell an upstream outage such as ``llm_unavailable``
+        from a broken pipeline. Failures that name none aren't in it, and other
+        statuses group under NULL, so a skip's ``recent_success`` can't split
+        them.
         """
+        failure_reason = case(
+            (LifecycleAudit.status == "failure", LifecycleAudit.stats["reason"].astext),
+            else_=None,
+        ).label("failure_reason")
         stmt = (
             select(
                 LifecycleAudit.action,
                 LifecycleAudit.status,
+                failure_reason,
                 func.count().label("row_count"),
                 func.max(LifecycleAudit.started_at).label("latest_started_at"),
                 func.max(LifecycleAudit.finished_at).label("latest_finished_at"),
             )
             .where(LifecycleAudit.started_at > func.now() - timedelta(hours=since_hours))
-            .group_by(LifecycleAudit.action, LifecycleAudit.status)
+            .group_by(LifecycleAudit.action, LifecycleAudit.status, failure_reason)
         )
         if triggered_by is not None:
             stmt = stmt.where(LifecycleAudit.triggered_by == triggered_by)
@@ -16708,19 +17642,23 @@ class PostgresService:
             rows = (await session.execute(stmt)).all()
 
         actions: dict[str, dict[str, Any]] = {}
-        for action, status, row_count, latest_started_at, latest_finished_at in rows:
+        for action, status, reason, row_count, latest_started_at, latest_finished_at in rows:
             summary = actions.setdefault(
                 action,
                 {
                     "total": 0,
                     "statuses": {},
+                    "failure_reasons": {},
                     "latest_started_at": None,
                     "latest_finished_at": None,
                 },
             )
             count = int(row_count)
             summary["total"] += count
-            summary["statuses"][status] = count
+            # A status now spans one group per failure reason, so add, don't assign.
+            summary["statuses"][status] = summary["statuses"].get(status, 0) + count
+            if reason is not None:
+                summary["failure_reasons"][reason] = summary["failure_reasons"].get(reason, 0) + count
             if summary["latest_started_at"] is None or latest_started_at > summary["latest_started_at"]:
                 summary["latest_started_at"] = latest_started_at
             if latest_finished_at is not None and (

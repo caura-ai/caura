@@ -22,11 +22,17 @@ without a redeploy.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
+from common.constants import QUARANTINE_REJECT_ACTION, QUARANTINE_RELEASE_ACTION
 from core_api.audit_actor import audit_principal
 from core_api.clients.storage_client import get_storage_client
 from core_api.services.audit_queue import get_audit_queue
+
+if TYPE_CHECKING:
+    from core_api.auth import AuthContext
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +40,25 @@ logger = logging.getLogger(__name__)
 # its text: the log is hash-chained, so a row cannot be redacted when the memory
 # is deleted later.
 _MEMORY_TEXT_FIELDS = frozenset({"title", "object_value", "source_uri", "predicate"})
+
+# These state changes must take the critical overflow path on every surface,
+# including callers that omit the opt-in flag. Match both fields so unrelated
+# events with a generic action name do not become synchronous under load.
+_CRITICAL_EVENTS = frozenset(
+    {
+        ("bulk_delete", "memory"),
+        ("delete", "memory"),
+        ("ingest_undo", "memory"),
+        ("status_update", "memory"),
+        (QUARANTINE_RELEASE_ACTION, "memory"),
+        (QUARANTINE_REJECT_ACTION, "memory"),
+        ("agent_trust_update", "agent"),
+        ("agent_fleet_update", "agent"),
+        ("delete", "agent"),
+        ("keystone.set", "keystone"),
+        ("keystone.delete", "keystone"),
+    }
+)
 
 
 async def _post_audit_sync(payload: dict) -> None:
@@ -69,7 +94,9 @@ async def log_action(
     queue overflow: when the queue is full, it falls back to a
     synchronous storage POST instead of dropping. Non-critical events
     keep the fire-and-forget enqueue (drop-with-counter on overflow), so
-    the high-volume hot path is unaffected.
+    the high-volume hot path is unaffected. The destructive/admin event
+    categories in ``_CRITICAL_EVENTS`` always use this overflow protection;
+    callers can opt other categories in with ``critical=True``.
     """
     # Copy before projecting: callers may still need their original detail.
     detail = dict(detail or {})
@@ -115,6 +142,7 @@ async def log_action(
         # across a retry of the same enqueued event.
         "client_event_id": str(uuid4()),
     }
+    critical = critical or (action, resource_type) in _CRITICAL_EVENTS
     queue = get_audit_queue()
     if queue is not None:
         # Non-blocking enqueue. Overflow is mapped to a structured
@@ -128,16 +156,16 @@ async def log_action(
             return
         # Critical event rejected by a full queue: sync POST so the decision
         # isn't dropped. If that ALSO fails (queue saturated AND storage down),
-        # log loudly but do NOT propagate — a critical audit precedes an
-        # enforcement action (a 4xx reject or a soft-delete), and a failing
-        # audit must not block it (else the row the policy means to drop stays).
+        # log loudly but do NOT propagate. Some events precede enforcement;
+        # others describe an already-committed mutation. A logging failure must
+        # neither block enforcement nor report a committed operation as failed.
         logger.warning("audit queue full; writing critical %r event synchronously", action)
         try:
             await _post_audit_sync(payload)
         except Exception:
             logger.exception(
                 "audit queue full AND sync fallback failed; critical %r event LOST "
-                "(storage degraded?) — proceeding so enforcement isn't blocked",
+                "(storage degraded?) — proceeding with the operation",
                 action,
             )
         return
@@ -188,3 +216,65 @@ async def log_cross_tenant_read(
                 "result_count_from_this_tenant": ((result_count_by_tenant or {}).get(src)),
             },
         )
+
+
+def rows_per_tenant(rows: Iterable[object]) -> dict[str, int]:
+    """Count served rows by ``tenant_id``, for a widened read's audit.
+
+    Takes storage dict rows and attribute-bearing rows alike; a row without a
+    ``tenant_id`` is not counted.
+    """
+    counts: dict[str, int] = {}
+    for row in rows:
+        tenant = row.get("tenant_id") if isinstance(row, dict) else getattr(row, "tenant_id", None)
+        if tenant:
+            counts[tenant] = counts.get(tenant, 0) + 1
+    return counts
+
+
+async def log_widened_cross_tenant_read(
+    auth: AuthContext,
+    *,
+    surface: str,
+    result_count_by_tenant: dict[str, int] | None = None,
+) -> None:
+    """Audit a REST read that spans the caller's readable set.
+
+    One ``cross_tenant_read`` event per readable tenant other than home, as
+    ``log_cross_tenant_read`` writes it. ``result_count_by_tenant`` is what the
+    response served from each tenant (``rows_per_tenant``); omit it when the
+    response does not say which tenant a row came from. No-op for a
+    single-tenant credential.
+    """
+    await log_cross_tenant_read(
+        home_tenant_id=auth.tenant_id,
+        home_agent_id=auth.agent_id,
+        source_tenants=auth.source_tenants_for_audit(),
+        surface=surface,
+        result_count_by_tenant=result_count_by_tenant,
+    )
+
+
+async def log_pinned_cross_tenant_read(
+    auth: AuthContext,
+    tenant_id: str,
+    *,
+    surface: str,
+    result_count: int | None = None,
+) -> None:
+    """Audit a REST read that names one tenant other than the caller's home.
+
+    A cross-tenant credential may pin ``tenant_id`` to any tenant in its
+    readable set. That reads only the named tenant, so the event goes to that
+    tenant alone. No-op when the named tenant is home, and for a credential
+    that reads only one tenant: a single-tenant key, a person, the admin key.
+    """
+    if not (auth.is_cross_tenant_read and auth.tenant_id and tenant_id) or tenant_id == auth.tenant_id:
+        return
+    await log_cross_tenant_read(
+        home_tenant_id=auth.tenant_id,
+        home_agent_id=auth.agent_id,
+        source_tenants=[tenant_id],
+        surface=surface,
+        result_count_by_tenant=None if result_count is None else {tenant_id: result_count},
+    )

@@ -19,7 +19,8 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from core_worker.clients import identity_token, storage_client
+from common import identity_token
+from core_worker.clients import storage_client
 
 pytestmark = pytest.mark.asyncio
 

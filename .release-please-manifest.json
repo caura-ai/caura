@@ -1,5 +1,5 @@
 {
-  ".": "3.42.0",
-  "plugin": "2.28.1",
-  "clients/collaboration": "0.6.0"
+  ".": "3.57.1",
+  "plugin": "2.29.2",
+  "clients/collaboration": "0.7.1"
 }

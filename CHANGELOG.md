@@ -10,6 +10,515 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [3.57.1](https://github.com/caura-ai/caura/compare/backend-v3.57.0...backend-v3.57.1) (2026-12-14)
+
+
+### Dependencies
+
+* Bump the "weekly" group with 5 updates across multiple ecosystems ([#2596](https://github.com/caura-ai/caura/issues/2596)) ([af2720d](https://github.com/caura-ai/caura/commit/af2720d12525949e6f8b93b62edb736c4f74267e))
+
+## [3.57.0](https://github.com/caura-ai/caura/compare/backend-v3.56.13...backend-v3.57.0) (2026-12-10)
+
+
+### Features
+
+* graph ontology, and a Neo4j graph beside Postgres ([#2582](https://github.com/caura-ai/caura/issues/2582)) ([3552659](https://github.com/caura-ai/caura/commit/3552659b10689c328134e9ccc4f8f2bb72bc8487))
+
+
+### Dependencies
+
+* Bump the "weekly" group with 5 updates across multiple ecosystems ([#2591](https://github.com/caura-ai/caura/issues/2591)) ([002f1cf](https://github.com/caura-ai/caura/commit/002f1cf5b56d9b33097950977338a823d7ffa04d))
+
+
+### Code Refactoring
+
+* **core-api:** build the collaboration-bus headers in one place ([#2577](https://github.com/caura-ai/caura/issues/2577)) ([639ab17](https://github.com/caura-ai/caura/commit/639ab17af2c66416506c485fec78630dd82b52e9))
+* **core-api:** remove six unused definitions ([#2575](https://github.com/caura-ai/caura/issues/2575)) ([a6b219a](https://github.com/caura-ai/caura/commit/a6b219ab0e13a66d8b5a1b2dd1a10303d13cadbf))
+* **core-api:** share one require_tenant for STM and skills inbox ([#2576](https://github.com/caura-ai/caura/issues/2576)) ([a8a6c79](https://github.com/caura-ai/caura/commit/a8a6c7933733fd788072017a83f6be16959ebd91))
+* declare the storage shared secret once for all three services ([#2579](https://github.com/caura-ai/caura/issues/2579)) ([f659307](https://github.com/caura-ai/caura/commit/f659307c5679bb0f6f2b6d84ce4b484fe6718a57))
+* share one Cloud Run ID-token client between core-api and core-worker ([#2578](https://github.com/caura-ai/caura/issues/2578)) ([deffb12](https://github.com/caura-ai/caura/commit/deffb126d4351c78cb2877c109840f9073fb462a))
+
+## [3.56.13](https://github.com/caura-ai/caura/compare/backend-v3.56.12...backend-v3.56.13) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** make the root requirements.txt installable again ([#2570](https://github.com/caura-ai/caura/issues/2570)) ([f8d7d7c](https://github.com/caura-ai/caura/commit/f8d7d7ce9346ca9e156a551d7b9f15feed4479bb))
+
+## [3.56.12](https://github.com/caura-ai/caura/compare/backend-v3.56.11...backend-v3.56.12) (2026-12-07)
+
+
+### Dependencies
+
+* **actions:** bump the actions group with 2 updates ([#2557](https://github.com/caura-ai/caura/issues/2557)) ([081981b](https://github.com/caura-ai/caura/commit/081981bafe8bf493b2fc6465ad362265e84f8181))
+* update httpx2 requirement from &lt;3,&gt;=2.16.0 to &gt;=2.17.1,&lt;3 ([#2555](https://github.com/caura-ai/caura/issues/2555)) ([aaf092d](https://github.com/caura-ai/caura/commit/aaf092d1e60bae3f8858bfb6662dd72801cf36b4))
+* update pyotp requirement from &gt;=2.12.1 to &gt;=2.12.4 ([#2554](https://github.com/caura-ai/caura/issues/2554)) ([f1d8d96](https://github.com/caura-ai/caura/commit/f1d8d966fe6dafaae05b97f263aa0a194df9050b))
+* update uvicorn requirement from &lt;1,&gt;=0.54.0 to &gt;=0.55.0,&lt;1 ([#2553](https://github.com/caura-ai/caura/issues/2553)) ([b8abd25](https://github.com/caura-ai/caura/commit/b8abd25fcf247bc33f4ea95dc78006d05cf5f0f4))
+
+## [3.56.11](https://github.com/caura-ai/caura/compare/backend-v3.56.10...backend-v3.56.11) (2026-12-07)
+
+
+### Bug Fixes
+
+* **background:** remember a full tenant budget instead of asking the writer each attempt ([#2549](https://github.com/caura-ai/caura/issues/2549)) ([e366a41](https://github.com/caura-ai/caura/commit/e366a4182e492e63451d50eefbd8640d83b7d820))
+* **background:** save deferred retry references in batches ([#2550](https://github.com/caura-ai/caura/issues/2550)) ([be5451d](https://github.com/caura-ai/caura/commit/be5451dced7a1e26f3348f9eabc0824b94417716))
+
+
+### Dependencies
+
+* **clients:** bump prettier from 3.10.1 to 3.10.2 in /clients/typescript in the clients-npm-minor-patch group across 1 directory ([#2558](https://github.com/caura-ai/caura/issues/2558)) ([7a8507d](https://github.com/caura-ai/caura/commit/7a8507dc1f62d0eb233be9ff6d206c560c952d95))
+* **docker:** bump python from `5e2bdb1` to `5b5fe80` in /core-api ([#2559](https://github.com/caura-ai/caura/issues/2559)) ([829d2d2](https://github.com/caura-ai/caura/commit/829d2d27ee775ca9a93754725930f076dcc7269f))
+* **docker:** bump python from `5e2bdb1` to `5b5fe80` in /core-operations ([#2560](https://github.com/caura-ai/caura/issues/2560)) ([00f3b54](https://github.com/caura-ai/caura/commit/00f3b54955e71bdddca044b5e75f4036c85e78c2))
+* **docker:** bump python from `5e2bdb1` to `5b5fe80` in /core-storage-api ([#2561](https://github.com/caura-ai/caura/issues/2561)) ([139b563](https://github.com/caura-ai/caura/commit/139b563af7308e7802bd78f4bfd81c9f0826cd99))
+* **docker:** bump python from `5e2bdb1` to `5b5fe80` in /core-worker ([#2562](https://github.com/caura-ai/caura/issues/2562)) ([0d57358](https://github.com/caura-ai/caura/commit/0d57358f5785f4bbe27bd1f63e3fbda8726904f0))
+
+## [3.56.10](https://github.com/caura-ai/caura/compare/backend-v3.56.9...backend-v3.56.10) (2026-12-02)
+
+
+### Bug Fixes
+
+* **core-api:** record every cross-tenant content read in the audit log ([#2546](https://github.com/caura-ai/caura/issues/2546)) ([63e8a97](https://github.com/caura-ai/caura/commit/63e8a97825848bea8d3d74853493e6884053cc66))
+
+## [3.56.9](https://github.com/caura-ai/caura/compare/backend-v3.56.8...backend-v3.56.9) (2026-12-02)
+
+
+### Bug Fixes
+
+* **background:** stop reporting slow retry saves as lost ([#2544](https://github.com/caura-ai/caura/issues/2544)) ([803d76e](https://github.com/caura-ai/caura/commit/803d76ee6dacbfdf4ab8fc3a7625bb9cfeebe3a6))
+* **core-api:** preserve source snapshot chunks in contradiction detection ([#2527](https://github.com/caura-ai/caura/issues/2527)) ([75dbca7](https://github.com/caura-ai/caura/commit/75dbca7ebad43de4e9ab996edd6f371b61b4fb0b))
+* **core-api:** retrieve school history for reunion questions ([#2526](https://github.com/caura-ai/caura/issues/2526)) ([3801bc4](https://github.com/caura-ai/caura/commit/3801bc4d0e01675a8bb410902b9d5f8057077a4c))
+* **core-storage-api:** the dedup sweep finds a large fleet's neighbours through the vector index ([#2543](https://github.com/caura-ai/caura/issues/2543)) ([9ccee53](https://github.com/caura-ai/caura/commit/9ccee53c5c5cc86afe885e3263d9e63aebeb4f2e))
+* **search:** answer a storage timeout with a retryable 503, not a 500 ([#2524](https://github.com/caura-ai/caura/issues/2524)) ([08120e9](https://github.com/caura-ai/caura/commit/08120e9f823c005d4964a014a14fdddeccb6c5a5))
+* **search:** let the scored search's tenant scan run in parallel again ([#2523](https://github.com/caura-ai/caura/issues/2523)) ([44a8f16](https://github.com/caura-ai/caura/commit/44a8f16bc34c034111b97d01402b022e77a79fd8))
+* the nightly entity merge reaches every entity, through the name index when a type is large ([#2545](https://github.com/caura-ai/caura/issues/2545)) ([971b31a](https://github.com/caura-ai/caura/commit/971b31a4a27b51541eba9d48f97c893795750a98))
+
+
+### Dependencies
+
+* **actions:** bump the actions group with 2 updates ([#2535](https://github.com/caura-ai/caura/issues/2535)) ([12902f5](https://github.com/caura-ai/caura/commit/12902f5a74cd974a29b7f1d0b11fdedc47aa7dd1))
+* **ci:** bump packaging from 26.3 to 26.4 in /.github/legacy-name-ratchet in the legacy-name-ratchet-minor-patch group ([#2542](https://github.com/caura-ai/caura/issues/2542)) ([e04fb40](https://github.com/caura-ai/caura/commit/e04fb40f8ae3f62b3d62b587649a09b7c3d5a314))
+* **clients:** bump @types/node from 26.6.6 to 26.6.11 in /clients/typescript in the clients-npm-minor-patch group across 1 directory ([#2536](https://github.com/caura-ai/caura/issues/2536)) ([7d23496](https://github.com/caura-ai/caura/commit/7d234965fcdf2e59773acb15a824d5390433495e))
+* **docker:** bump datadog/serverless-init from `b3e42de` to `2071424` in /core-api ([#2537](https://github.com/caura-ai/caura/issues/2537)) ([b55dd3c](https://github.com/caura-ai/caura/commit/b55dd3cb1c7c9c5836a06aed29d598f6c543399e))
+* **docker:** bump datadog/serverless-init from `b3e42de` to `2071424` in /core-operations ([#2538](https://github.com/caura-ai/caura/issues/2538)) ([53550aa](https://github.com/caura-ai/caura/commit/53550aa5d50cea3f4449fa4c7d99669f92025b6e))
+* **docker:** bump datadog/serverless-init from `b3e42de` to `2071424` in /core-storage-api ([#2539](https://github.com/caura-ai/caura/issues/2539)) ([58f788e](https://github.com/caura-ai/caura/commit/58f788e3ac369d521637c297b7563346513f2e63))
+* **docker:** bump datadog/serverless-init from `b3e42de` to `2071424` in /core-worker ([#2541](https://github.com/caura-ai/caura/issues/2541)) ([365f914](https://github.com/caura-ai/caura/commit/365f91409459941d0f5bf4c8b251aaf979b92b45))
+* **plugin:** bump @types/node from 26.6.6 to 26.6.11 in /plugin in the npm-minor-patch group ([#2529](https://github.com/caura-ai/caura/issues/2529)) ([118f161](https://github.com/caura-ai/caura/commit/118f161766474bf74e92c92d96c820f6632421e8))
+* **release:** bump packaging from 26.3 to 26.4 in /.github/pypi-build in the pypi-build-minor-patch group ([#2540](https://github.com/caura-ai/caura/issues/2540)) ([0681fdf](https://github.com/caura-ai/caura/commit/0681fdfd8a615cfc9e8e5cf62e16163563c8b7f4))
+* update google-genai requirement from &gt;=3.3.0 to &gt;=3.6.1 ([#2534](https://github.com/caura-ai/caura/issues/2534)) ([6c93427](https://github.com/caura-ai/caura/commit/6c93427d43d92697e4a218d269897bef4546ffc1))
+* update pyotp requirement from &gt;=2.10.0 to &gt;=2.12.1 ([#2533](https://github.com/caura-ai/caura/issues/2533)) ([69a6d97](https://github.com/caura-ai/caura/commit/69a6d971f5100b23c351851994501f52e60a8299))
+* update redis requirement from &lt;9,&gt;=8.1.0 to &gt;=8.2.0,&lt;9 ([#2530](https://github.com/caura-ai/caura/issues/2530)) ([1790dcb](https://github.com/caura-ai/caura/commit/1790dcb6eac6ee905d2f27790f09badd48d7e044))
+
+## [3.56.8](https://github.com/caura-ai/caura/compare/backend-v3.56.7...backend-v3.56.8) (2026-11-26)
+
+
+### Bug Fixes
+
+* **core-api:** rank subscription evidence for count questions ([#2522](https://github.com/caura-ai/caura/issues/2522)) ([716f0f0](https://github.com/caura-ai/caura/commit/716f0f0e9c23dfe5e1b6e6a798a2b057f3146821))
+* **fleet:** record who queues fleet commands and require an org admin for educate ([#2516](https://github.com/caura-ai/caura/issues/2516)) ([85519c7](https://github.com/caura-ai/caura/commit/85519c72a04c05dc4c67e45e4e86af9cffea2586))
+* **keystones:** purge expired fetch records daily ([#2519](https://github.com/caura-ai/caura/issues/2519)) ([70c3c0f](https://github.com/caura-ai/caura/commit/70c3c0f5395e488a68c56b7f1e48bd49a221dc2d))
+* **plugin:** ground personalized advice in recalled memories ([#2521](https://github.com/caura-ai/caura/issues/2521)) ([7c8bbb1](https://github.com/caura-ai/caura/commit/7c8bbb14a1c60bcf6e26f6df44c1be4d4cccb795))
+
+## [3.56.7](https://github.com/caura-ai/caura/compare/backend-v3.56.6...backend-v3.56.7) (2026-11-25)
+
+
+### Documentation
+
+* **core-api:** describe the public stats endpoint without naming a consumer ([#2517](https://github.com/caura-ai/caura/issues/2517)) ([f232b02](https://github.com/caura-ai/caura/commit/f232b02477187f8e633d8ada1babc03f05bb5ae2))
+
+## [3.56.6](https://github.com/caura-ai/caura/compare/backend-v3.56.5...backend-v3.56.6) (2026-11-25)
+
+
+### Bug Fixes
+
+* **contradiction:** hold the batch judge's change to the two statements ([#2513](https://github.com/caura-ai/caura/issues/2513)) ([4f439f1](https://github.com/caura-ai/caura/commit/4f439f1ccdf46d6bbdb9f52fb72645b48d260fda))
+
+## [3.56.5](https://github.com/caura-ai/caura/compare/backend-v3.56.4...backend-v3.56.5) (2026-11-24)
+
+
+### Dependencies
+
+* update pydantic-settings requirement from &lt;3,&gt;=2.16.1 to &gt;=2.16.3,&lt;3 ([#2498](https://github.com/caura-ai/caura/issues/2498)) ([84c6ee0](https://github.com/caura-ai/caura/commit/84c6ee0c7a884206f8a98b1d4fe7c5baf567d91a))
+
+## [3.56.4](https://github.com/caura-ai/caura/compare/backend-v3.56.3...backend-v3.56.4) (2026-11-24)
+
+
+### Bug Fixes
+
+* **core-storage-api:** retry a dropped connect once even when it failed slowly ([#2510](https://github.com/caura-ai/caura/issues/2510)) ([1a98f60](https://github.com/caura-ai/caura/commit/1a98f60a0c1e4f15eb02bc09669bb854bba0b7d9))
+
+
+### Dependencies
+
+* **actions:** bump the actions group with 2 updates ([#2501](https://github.com/caura-ai/caura/issues/2501)) ([0a2d9c4](https://github.com/caura-ai/caura/commit/0a2d9c42cb674482a955bf8e8ad839c9c283a583))
+* bump @playwright/test from 1.65.0 to 1.65.1 in the npm-minor-patch group ([#2495](https://github.com/caura-ai/caura/issues/2495)) ([4c82c75](https://github.com/caura-ai/caura/commit/4c82c75f63645d3124ac73a127e1bf3822625136))
+* **docker:** bump datadog/serverless-init from `6cb81a6` to `b3e42de` in /core-api ([#2502](https://github.com/caura-ai/caura/issues/2502)) ([83c66fa](https://github.com/caura-ai/caura/commit/83c66fa58920b0d1ee01c189445168eb012bf518))
+* **docker:** bump datadog/serverless-init from `6cb81a6` to `b3e42de` in /core-operations ([#2503](https://github.com/caura-ai/caura/issues/2503)) ([80393cf](https://github.com/caura-ai/caura/commit/80393cfd000471954850d38c0aacfe0f6a9f0bb8))
+* update fastapi requirement from &lt;1,&gt;=0.162.5 to &gt;=0.165.0,&lt;1 ([#2496](https://github.com/caura-ai/caura/issues/2496)) ([0fb56f6](https://github.com/caura-ai/caura/commit/0fb56f62a348c5b6f4b7522541c2f4863850b903))
+* update openai requirement from &lt;4,&gt;=3.46.0 to &gt;=3.57.0,&lt;4 ([#2497](https://github.com/caura-ai/caura/issues/2497)) ([32ca222](https://github.com/caura-ai/caura/commit/32ca2227ba89ede8e4bbf4b403d6a5f3345d104b))
+* update pydantic requirement from &lt;3,&gt;=2.14.3 to &gt;=2.14.4,&lt;3 ([#2500](https://github.com/caura-ai/caura/issues/2500)) ([9f59c39](https://github.com/caura-ai/caura/commit/9f59c399d5748bcf3229e8b605768b11bc605a2e))
+* update sqlalchemy requirement from &lt;2.2,&gt;=2.1.8 to &gt;=2.1.9,&lt;2.2 ([#2499](https://github.com/caura-ai/caura/issues/2499)) ([81aba83](https://github.com/caura-ai/caura/commit/81aba83bf1b52c1b810d94557a5fa70620e23c2c))
+
+## [3.56.3](https://github.com/caura-ai/caura/compare/backend-v3.56.2...backend-v3.56.3) (2026-11-23)
+
+
+### Bug Fixes
+
+* **core-storage-api:** the dedup sweep finds each neighbour through the fleet index ([#2506](https://github.com/caura-ai/caura/issues/2506)) ([9b59290](https://github.com/caura-ai/caura/commit/9b59290493f41e925a52a5f58c933bc173c74433))
+
+
+### Dependencies
+
+* **docker:** bump datadog/serverless-init from `6cb81a6` to `b3e42de` in /core-storage-api ([#2504](https://github.com/caura-ai/caura/issues/2504)) ([6c35c0d](https://github.com/caura-ai/caura/commit/6c35c0d58524c493a977aea5c0b1c3815c962ffd))
+* **docker:** bump datadog/serverless-init from `6cb81a6` to `b3e42de` in /core-worker ([#2505](https://github.com/caura-ai/caura/issues/2505)) ([b75bba9](https://github.com/caura-ai/caura/commit/b75bba94bb747d4226265725596884a2d0d2041f))
+
+## [3.56.2](https://github.com/caura-ai/caura/compare/backend-v3.56.1...backend-v3.56.2) (2026-11-21)
+
+
+### Bug Fixes
+
+* **core-storage-api:** a usage flush writes its rows in key order, so concurrent flushes don't deadlock ([#2493](https://github.com/caura-ai/caura/issues/2493)) ([7004f65](https://github.com/caura-ai/caura/commit/7004f65dce8f1f39b4f58da161661865b4ffff4d))
+
+## [3.56.1](https://github.com/caura-ai/caura/compare/backend-v3.56.0...backend-v3.56.1) (2026-11-20)
+
+
+### Bug Fixes
+
+* **ci:** an [@claude](https://github.com/claude) whose review never ran gets a comment saying so ([#2489](https://github.com/caura-ai/caura/issues/2489)) ([0ad053c](https://github.com/caura-ai/caura/commit/0ad053cb3fadafb407b098cf676636b1b4567070))
+* **core-api:** the broker's tool-output captures are private ([#2491](https://github.com/caura-ai/caura/issues/2491)) ([86b1fad](https://github.com/caura-ai/caura/commit/86b1fadb36dcc531bce622761e06f6daac8d3736))
+
+## [3.56.0](https://github.com/caura-ai/caura/compare/backend-v3.55.8...backend-v3.56.0) (2026-11-19)
+
+
+### Features
+
+* **core-api:** openWorldHint on every tool; directory responses without internal fields ([#2486](https://github.com/caura-ai/caura/issues/2486)) ([4e09abb](https://github.com/caura-ai/caura/commit/4e09abb8309dba052819c2bb3ec5c601ea329519))
+
+
+### Bug Fixes
+
+* **core-storage-api:** reopen a dropped connect; a read that loses its connection answers 503 ([#2488](https://github.com/caura-ai/caura/issues/2488)) ([7a5a7b4](https://github.com/caura-ai/caura/commit/7a5a7b4a788b9a971172a4a275c47976d73b0dfd))
+
+
+### Documentation
+
+* `docs/api-surfaces.md`. ([4e09abb](https://github.com/caura-ai/caura/commit/4e09abb8309dba052819c2bb3ec5c601ea329519))
+
+## [3.55.8](https://github.com/caura-ai/caura/compare/backend-v3.55.7...backend-v3.55.8) (2026-11-19)
+
+
+### Bug Fixes
+
+* **core-storage-api:** a tenant out of model budget claims no replays ([#2484](https://github.com/caura-ai/caura/issues/2484)) ([d5a2db4](https://github.com/caura-ai/caura/commit/d5a2db4ceda2c7f4014043a451963f85c890d55b))
+
+
+### Code Refactoring
+
+* **core-api:** one parser for background admission answers ([#2483](https://github.com/caura-ai/caura/issues/2483)) ([45217cd](https://github.com/caura-ai/caura/commit/45217cda350dade9f4dab3fd209e4de9ef6af4f1))
+
+## [3.55.7](https://github.com/caura-ai/caura/compare/backend-v3.55.6...backend-v3.55.7) (2026-11-18)
+
+
+### Bug Fixes
+
+* **core-api:** a deferred contradiction check no longer re-runs its queries every second ([#2481](https://github.com/caura-ai/caura/issues/2481)) ([7b8c7a6](https://github.com/caura-ai/caura/commit/7b8c7a6884a8f9b845d02c8dffd07689747dc036))
+
+## [3.55.6](https://github.com/caura-ai/caura/compare/backend-v3.55.5...backend-v3.55.6) (2026-11-18)
+
+
+### Bug Fixes
+
+* **core-api:** a released held write asks for its embedding ([#2477](https://github.com/caura-ai/caura/issues/2477)) ([0e3a974](https://github.com/caura-ai/caura/commit/0e3a9742244dc32f2e904aeff8bc8224e4929bcf))
+* **core-storage-api:** the entity-overlap query starts from the seed's entities ([#2478](https://github.com/caura-ai/caura/issues/2478)) ([38f9a90](https://github.com/caura-ai/caura/commit/38f9a905502027bfaf80e6c1beda0a88337b5ee6))
+* **crystallizer:** a dedup batch that times out no longer sinks the sweep ([#2479](https://github.com/caura-ai/caura/issues/2479)) ([7ac3180](https://github.com/caura-ai/caura/commit/7ac3180c7ad9df9ae32a5e618a8c29ab7dee5278))
+
+## [3.55.5](https://github.com/caura-ai/caura/compare/backend-v3.55.4...backend-v3.55.5) (2026-11-18)
+
+
+### Bug Fixes
+
+* **core-api:** a refused conflict review answers with storage's reason ([#2473](https://github.com/caura-ai/caura/issues/2473)) ([d161838](https://github.com/caura-ai/caura/commit/d161838bcdedb10f2317406118e1b45708ba618a))
+
+
+### Documentation
+
+* Caura Rail clients in Datadog ([#2476](https://github.com/caura-ai/caura/issues/2476)) ([6ec468c](https://github.com/caura-ai/caura/commit/6ec468cff5d396696220ff46999bdcd2885f8868))
+
+## [3.55.4](https://github.com/caura-ai/caura/compare/backend-v3.55.3...backend-v3.55.4) (2026-11-18)
+
+
+### Bug Fixes
+
+* **storage:** one pending conflict record per pair ([#2471](https://github.com/caura-ai/caura/issues/2471)) ([93e21f6](https://github.com/caura-ai/caura/commit/93e21f6d2a1b4a317f820ba411b48b240f478865))
+
+## [3.55.3](https://github.com/caura-ai/caura/compare/backend-v3.55.2...backend-v3.55.3) (2026-11-18)
+
+
+### Bug Fixes
+
+* **core-api:** directory keystones description describes, does not direct ([#2469](https://github.com/caura-ai/caura/issues/2469)) ([9c4ead9](https://github.com/caura-ai/caura/commit/9c4ead9f2fff6b2e76686394328cee6ee147f083))
+
+## [3.55.2](https://github.com/caura-ai/caura/compare/backend-v3.55.1...backend-v3.55.2) (2026-11-17)
+
+
+### Documentation
+
+* keep the Langfuse OTLP header on one line on Linux ([#2467](https://github.com/caura-ai/caura/issues/2467)) ([97bac5c](https://github.com/caura-ai/caura/commit/97bac5c014c063333187e5008c8d397bd1708e8c))
+
+## [3.55.1](https://github.com/caura-ai/caura/compare/backend-v3.55.0...backend-v3.55.1) (2026-11-17)
+
+
+### Bug Fixes
+
+* **core-api:** directory recall/write findable by tool search; rows sent once ([#2464](https://github.com/caura-ai/caura/issues/2464)) ([75cef00](https://github.com/caura-ai/caura/commit/75cef00a8d37ac621d60138aa51741f469a3b361))
+
+
+### Documentation
+
+* `docs/api-surfaces.md`. ([75cef00](https://github.com/caura-ai/caura/commit/75cef00a8d37ac621d60138aa51741f469a3b361))
+
+## [3.55.0](https://github.com/caura-ai/caura/compare/backend-v3.54.0...backend-v3.55.0) (2026-11-17)
+
+
+### Features
+
+* **lifecycle:** count lifecycle failures by reason for the deploy gate ([#2462](https://github.com/caura-ai/caura/issues/2462)) ([298875f](https://github.com/caura-ai/caura/commit/298875f7c88432c0b2c5939e067bc58cd4a46d09))
+
+## [3.54.0](https://github.com/caura-ai/caura/compare/backend-v3.53.2...backend-v3.54.0) (2026-11-17)
+
+
+### Features
+
+* **core-api:** record every conflict for review per tenant ([#2460](https://github.com/caura-ai/caura/issues/2460)) ([99831bd](https://github.com/caura-ai/caura/commit/99831bd73ddb8119b23ba81cb2530c2593d43821))
+
+
+### Bug Fixes
+
+* **core-api:** directory surface allowlist and fleet-less search scope ([#2457](https://github.com/caura-ai/caura/issues/2457)) ([43d14c1](https://github.com/caura-ai/caura/commit/43d14c17d43d62bdccd857d343da4c9a26fe3b43))
+
+## [3.53.2](https://github.com/caura-ai/caura/compare/backend-v3.53.1...backend-v3.53.2) (2026-11-17)
+
+
+### Dependencies
+
+* **docker:** bump python from `a0f5706` to `5e2bdb1` in /core-api ([#2451](https://github.com/caura-ai/caura/issues/2451)) ([6d6bdc3](https://github.com/caura-ai/caura/commit/6d6bdc397bb7b55af009b3f45f4a5f2a7eff4017))
+* **docker:** bump python from `a0f5706` to `5e2bdb1` in /core-operations ([#2452](https://github.com/caura-ai/caura/issues/2452)) ([72c87f4](https://github.com/caura-ai/caura/commit/72c87f492a502262d77d351236c490f15260ef8a))
+* **docker:** bump python from `a0f5706` to `5e2bdb1` in /core-worker ([#2454](https://github.com/caura-ai/caura/issues/2454)) ([4a0949c](https://github.com/caura-ai/caura/commit/4a0949cb4ef79f66909f3c1dda47fe084707348e))
+* update fastapi requirement from &lt;1,&gt;=0.162.0 to &gt;=0.162.5,&lt;1 ([#2449](https://github.com/caura-ai/caura/issues/2449)) ([70d32f8](https://github.com/caura-ai/caura/commit/70d32f82bf23bd2b65523a6ad13443363c5cd5be))
+* update google-auth requirement from &lt;3,&gt;=2.30 to &gt;=2.62.2,&lt;3 ([#2445](https://github.com/caura-ai/caura/issues/2445)) ([e7d5747](https://github.com/caura-ai/caura/commit/e7d5747bfb65d5893d143ef7230f79c9c91378ab))
+* update python-multipart requirement from &lt;1,&gt;=0.0.32 to &gt;=0.0.33,&lt;1 ([#2447](https://github.com/caura-ai/caura/issues/2447)) ([c668092](https://github.com/caura-ai/caura/commit/c668092f447cb97b9c1f227b5443bb5843aa487c))
+
+## [3.53.1](https://github.com/caura-ai/caura/compare/backend-v3.53.0...backend-v3.53.1) (2026-11-17)
+
+
+### Bug Fixes
+
+* **contradiction:** the batch judge states each check before its verdict ([#2442](https://github.com/caura-ai/caura/issues/2442)) ([4736542](https://github.com/caura-ai/caura/commit/473654290d5ed847d3a2c9621ccea11caab4ff4d))
+* **contradiction:** the entity-aware judge compares slots, not only entities ([#2458](https://github.com/caura-ai/caura/issues/2458)) ([b9d8481](https://github.com/caura-ai/caura/commit/b9d8481736f8aa5a37f74c275f02c2c77c753976))
+
+
+### Dependencies
+
+* **clients:** bump prettier from 3.9.10 to 3.10.1 in /clients/typescript in the clients-npm-minor-patch group across 1 directory ([#2450](https://github.com/caura-ai/caura/issues/2450)) ([8c098f5](https://github.com/caura-ai/caura/commit/8c098f5f8b82de92130ba4fd93c9faf1a33a681e))
+* **docker:** bump python from `a0f5706` to `5e2bdb1` in /core-storage-api ([#2453](https://github.com/caura-ai/caura/issues/2453)) ([e02f728](https://github.com/caura-ai/caura/commit/e02f7284fb34b3dda42d16933551b80bd8adbdb1))
+* update google-genai requirement from &gt;=2.34.0 to &gt;=3.3.0 ([#2448](https://github.com/caura-ai/caura/issues/2448)) ([903d449](https://github.com/caura-ai/caura/commit/903d449f9a6691d5f0257f5018ecf76a1eee6b94))
+* update markdown-it-py requirement from &lt;5,&gt;=4.2.0 to &gt;=4.3.0,&lt;5 ([#2446](https://github.com/caura-ai/caura/issues/2446)) ([b164a2a](https://github.com/caura-ai/caura/commit/b164a2ad5fd967e1a7a7b13cadf80600e87538c2))
+
+## [3.53.0](https://github.com/caura-ai/caura/compare/backend-v3.52.3...backend-v3.53.0) (2026-11-15)
+
+
+### Features
+
+* **core-api:** MCP tool annotations and a directory tool surface ([#2441](https://github.com/caura-ai/caura/issues/2441)) ([a3952a8](https://github.com/caura-ai/caura/commit/a3952a880af0793e18d9ff345d43ae33259c208f))
+
+
+### Bug Fixes
+
+* **contradiction:** retraction reads entity rows only where they settle the subject ([#2443](https://github.com/caura-ai/caura/issues/2443)) ([6fbfa8f](https://github.com/caura-ai/caura/commit/6fbfa8ffdf02f9948f4c8c24de6c62086fe57080))
+
+## [3.52.3](https://github.com/caura-ai/caura/compare/backend-v3.52.2...backend-v3.52.3) (2026-11-15)
+
+
+### Bug Fixes
+
+* **graph:** honour a caller's limit instead of loading the whole graph ([#2439](https://github.com/caura-ai/caura/issues/2439)) ([d14bb06](https://github.com/caura-ai/caura/commit/d14bb06921d6311654b495399b6b4f4328c2651d))
+
+## [3.52.2](https://github.com/caura-ai/caura/compare/backend-v3.52.1...backend-v3.52.2) (2026-11-15)
+
+
+### Bug Fixes
+
+* **core-api:** a memory map's reads stop at the newest it shows ([#2437](https://github.com/caura-ai/caura/issues/2437)) ([588b13e](https://github.com/caura-ai/caura/commit/588b13ed1e5dda96f7fe58d4a600f99bb021a882))
+
+## [3.52.1](https://github.com/caura-ai/caura/compare/backend-v3.52.0...backend-v3.52.1) (2026-11-15)
+
+
+### Bug Fixes
+
+* **search:** detect 'before it was last changed' as a history question ([#2434](https://github.com/caura-ai/caura/issues/2434)) ([b251a7b](https://github.com/caura-ai/caura/commit/b251a7b8d95e2838af555bfb83e4e55602d508dd))
+
+
+### Dependencies
+
+* bump opentelemetry-api to 1.45.2 for CVE-2026-126360 ([#2435](https://github.com/caura-ai/caura/issues/2435)) ([1053bf4](https://github.com/caura-ai/caura/commit/1053bf429e458c2631a42869254833ebcf72ec88))
+
+## [3.52.0](https://github.com/caura-ai/caura/compare/backend-v3.51.1...backend-v3.52.0) (2026-11-12)
+
+
+### Features
+
+* **observability:** OpenTelemetry GenAI memory spans ([#2430](https://github.com/caura-ai/caura/issues/2430)) ([1f64ecc](https://github.com/caura-ai/caura/commit/1f64ecc176a28b6c603f7c240b6ff2f1164abcb7))
+
+## [3.51.1](https://github.com/caura-ai/caura/compare/backend-v3.51.0...backend-v3.51.1) (2026-11-11)
+
+
+### Bug Fixes
+
+* bound background model work per tenant ([#2418](https://github.com/caura-ai/caura/issues/2418)) ([f2221a8](https://github.com/caura-ai/caura/commit/f2221a89fedb16349c5449b721672a997f900c1c))
+
+## [3.51.0](https://github.com/caura-ai/caura/compare/backend-v3.50.0...backend-v3.51.0) (2026-11-11)
+
+
+### Features
+
+* **core-api:** an open map takes only new points; the layout refits with growth ([#2423](https://github.com/caura-ai/caura/issues/2423)) ([c910c06](https://github.com/caura-ai/caura/commit/c910c064b1443e8856bd08c2d9db6b81405d65c7))
+
+## [3.50.0](https://github.com/caura-ai/caura/compare/backend-v3.49.0...backend-v3.50.0) (2026-11-11)
+
+
+### Features
+
+* **core-api:** serve the memory map from a saved layout ([#2421](https://github.com/caura-ai/caura/issues/2421)) ([8841125](https://github.com/caura-ai/caura/commit/88411255accafae7c941b45a85012398b03b9003))
+
+## [3.49.0](https://github.com/caura-ai/caura/compare/backend-v3.48.0...backend-v3.49.0) (2026-11-10)
+
+
+### Features
+
+* **storage:** save field layouts and positions ([#2416](https://github.com/caura-ai/caura/issues/2416)) ([f300e23](https://github.com/caura-ai/caura/commit/f300e23b51e9df253b6b33bb641691f341a947b7))
+
+## [3.48.0](https://github.com/caura-ai/caura/compare/backend-v3.47.0...backend-v3.48.0) (2026-11-10)
+
+
+### Features
+
+* **core-api:** log where a memory map build spends its time ([#2414](https://github.com/caura-ai/caura/issues/2414)) ([0a4341f](https://github.com/caura-ai/caura/commit/0a4341f987f78b9d65c73a3a006514ce7b1898d9))
+
+## [3.47.0](https://github.com/caura-ai/caura/compare/backend-v3.46.2...backend-v3.47.0) (2026-11-09)
+
+
+### Features
+
+* **batons:** tag handoff findings with baton_id on the write path ([#2365](https://github.com/caura-ai/caura/issues/2365)) ([ff17f39](https://github.com/caura-ai/caura/commit/ff17f39f3692f1049a7e4264b858ed86b7aa0fd6))
+
+## [3.46.2](https://github.com/caura-ai/caura/compare/backend-v3.46.1...backend-v3.46.2) (2026-11-09)
+
+
+### Dependencies
+
+* **core-worker:** move torch to 2.15.0 so setuptools can reach 84.2.1 ([#2408](https://github.com/caura-ai/caura/issues/2408)) ([375f80d](https://github.com/caura-ai/caura/commit/375f80d1f1b7e61457c7f442c012702718b80217))
+
+## [3.46.1](https://github.com/caura-ai/caura/compare/backend-v3.46.0...backend-v3.46.1) (2026-11-09)
+
+
+### Dependencies
+
+* **core-worker:** bump filelock to 4.2.9 and fsspec to 2026.9.0 ([#2405](https://github.com/caura-ai/caura/issues/2405)) ([4986d9f](https://github.com/caura-ai/caura/commit/4986d9f7dacaf525f37393eee4c87692520fe27e))
+
+## [3.46.0](https://github.com/caura-ai/caura/compare/backend-v3.45.4...backend-v3.46.0) (2026-11-09)
+
+
+### Features
+
+* **llm:** PLATFORM_LLM_BASE_URL points OpenAI chat calls at a compatible endpoint ([#2400](https://github.com/caura-ai/caura/issues/2400)) ([5af00de](https://github.com/caura-ai/caura/commit/5af00de07831843194ff0ec00372a3b66faecb28))
+
+
+### Bug Fixes
+
+* **entities:** in "V as the S", S is the subject, named with its attribute ([#2399](https://github.com/caura-ai/caura/issues/2399)) ([ddd8281](https://github.com/caura-ai/caura/commit/ddd828171c4bde6f316a1fcdfe5270807e76f1db))
+
+## [3.45.4](https://github.com/caura-ai/caura/compare/backend-v3.45.3...backend-v3.45.4) (2026-11-09)
+
+
+### Dependencies
+
+* **docker:** bump datadog/serverless-init from `30c3fcf` to `6cb81a6` in /core-storage-api ([#2391](https://github.com/caura-ai/caura/issues/2391)) ([0f440cb](https://github.com/caura-ai/caura/commit/0f440cbee1658fbf4755bd2402abe81074d02bc1))
+
+## [3.45.3](https://github.com/caura-ai/caura/compare/backend-v3.45.2...backend-v3.45.3) (2026-11-09)
+
+
+### Bug Fixes
+
+* **contradiction:** the reporter of a fact is not its subject ([#2396](https://github.com/caura-ai/caura/issues/2396)) ([920ce3b](https://github.com/caura-ai/caura/commit/920ce3be80dff40d76ce4db6dcfa51c14ba3b30b))
+* **entities:** an abbreviation a memory defines is an alias of its entity ([#2398](https://github.com/caura-ai/caura/issues/2398)) ([d9c65ab](https://github.com/caura-ai/caura/commit/d9c65ab6d36516c1ead759ffd83aa0d03e48f6a0))
+
+## [3.45.2](https://github.com/caura-ai/caura/compare/backend-v3.45.1...backend-v3.45.2) (2026-11-09)
+
+
+### Dependencies
+
+* **actions:** bump the actions group with 4 updates ([#2388](https://github.com/caura-ai/caura/issues/2388)) ([da1c9a7](https://github.com/caura-ai/caura/commit/da1c9a7add76ca6b332aacdc0c21f386a05b1ed3))
+* update cachetools requirement from &lt;8,&gt;=7.2.4 to &gt;=7.3.0,&lt;8 ([#2383](https://github.com/caura-ai/caura/issues/2383)) ([1e5b56d](https://github.com/caura-ai/caura/commit/1e5b56d89efaebc32732a8f348fb23cc752033a6))
+* update openai requirement from &lt;4,&gt;=3.41.0 to &gt;=3.46.0,&lt;4 ([#2384](https://github.com/caura-ai/caura/issues/2384)) ([710fd5f](https://github.com/caura-ai/caura/commit/710fd5fea7062990f3c1ce7853a460e57db39722))
+* update pydantic requirement from &lt;3,&gt;=2.14.2 to &gt;=2.14.3,&lt;3 ([#2385](https://github.com/caura-ai/caura/issues/2385)) ([9baf5e2](https://github.com/caura-ai/caura/commit/9baf5e22eb36ee7cf88b5c06a6f6eb436dc0af3b))
+* update sentry-sdk requirement from &lt;3,&gt;=2.73.0 to &gt;=2.74.0,&lt;3 ([#2386](https://github.com/caura-ai/caura/issues/2386)) ([71a1a2d](https://github.com/caura-ai/caura/commit/71a1a2db54105c4bdc761c985b9a6bebfecaef02))
+* update sqlalchemy requirement from &lt;2.2,&gt;=2.1.6 to &gt;=2.1.8,&lt;2.2 ([#2387](https://github.com/caura-ai/caura/issues/2387)) ([0c16481](https://github.com/caura-ai/caura/commit/0c1648178e1e94513bba959a2dd41aaa93de2598))
+
+## [3.45.1](https://github.com/caura-ai/caura/compare/backend-v3.45.0...backend-v3.45.1) (2026-11-09)
+
+
+### Dependencies
+
+* **docker:** bump datadog/serverless-init from `30c3fcf` to `6cb81a6` in /core-api ([#2389](https://github.com/caura-ai/caura/issues/2389)) ([f935fad](https://github.com/caura-ai/caura/commit/f935fad9f31c521e3113430829f208de87200326))
+* **docker:** bump datadog/serverless-init from `30c3fcf` to `6cb81a6` in /core-operations ([#2390](https://github.com/caura-ai/caura/issues/2390)) ([9329245](https://github.com/caura-ai/caura/commit/9329245123ee010c9f6d11bd7168ad252ffa006e))
+* **docker:** bump datadog/serverless-init from `30c3fcf` to `6cb81a6` in /core-worker ([#2392](https://github.com/caura-ai/caura/issues/2392)) ([e34fc01](https://github.com/caura-ai/caura/commit/e34fc0106007fd7ffe208a4b03008729a3a19a5e))
+
+## [3.45.0](https://github.com/caura-ai/caura/compare/backend-v3.44.1...backend-v3.45.0) (2026-11-08)
+
+
+### Features
+
+* **audit:** the web app can name the console place a write came from ([#2379](https://github.com/caura-ai/caura/issues/2379)) ([e539b0a](https://github.com/caura-ai/caura/commit/e539b0a8265f391097fbddc02961b2f390d0f8d3))
+
+
+### Bug Fixes
+
+* **core-api:** take a re-extraction's outcome from the worker, not the graph ([#2380](https://github.com/caura-ai/caura/issues/2380)) ([d72a3dc](https://github.com/caura-ai/caura/commit/d72a3dcae5253c816ecfa6677fd01c4266070216))
+
+## [3.44.1](https://github.com/caura-ai/caura/compare/backend-v3.44.0...backend-v3.44.1) (2026-11-08)
+
+
+### Bug Fixes
+
+* **search:** stop serving conflicted (stale) rows next to their correction ([#2373](https://github.com/caura-ai/caura/issues/2373)) ([db914c0](https://github.com/caura-ai/caura/commit/db914c053a686b3aa876d40971f95f4f334138ea))
+
+## [3.44.0](https://github.com/caura-ai/caura/compare/backend-v3.43.0...backend-v3.44.0) (2026-11-08)
+
+
+### Features
+
+* **common:** send a Cloud Run identity token to listed model backends ([#2375](https://github.com/caura-ai/caura/issues/2375)) ([f4b0940](https://github.com/caura-ai/caura/commit/f4b09401b0e6cd847ff6477b7a4c0faa049c130d))
+* **core-operations:** send a Cloud Run identity token when calling core-api ([#2374](https://github.com/caura-ai/caura/issues/2374)) ([0a60e8d](https://github.com/caura-ai/caura/commit/0a60e8d2470d3eb5e18f6f8b9e4046f8693a3021))
+
+## [3.43.0](https://github.com/caura-ai/caura/compare/backend-v3.42.1...backend-v3.43.0) (2026-11-08)
+
+
+### Features
+
+* **core-api:** a command to extract again the entity graphs the heuristic made ([#2371](https://github.com/caura-ai/caura/issues/2371)) ([393f713](https://github.com/caura-ai/caura/commit/393f713d7fcb588fbe21df5c8b782a0a97d70dea))
+
+
+### Bug Fixes
+
+* **core-api:** record extractions that fell back for a failure asking again would repeat ([#2369](https://github.com/caura-ai/caura/issues/2369)) ([de65225](https://github.com/caura-ai/caura/commit/de65225aa63bdee00b9f45ff093cc4bd7bdcbf57))
+
+## [3.42.1](https://github.com/caura-ai/caura/compare/backend-v3.42.0...backend-v3.42.1) (2026-11-08)
+
+
+### Bug Fixes
+
+* **core-api:** one admission policy for REST and MCP calls ([#2363](https://github.com/caura-ai/caura/issues/2363)) ([6ab3c29](https://github.com/caura-ai/caura/commit/6ab3c29adf8a759ee1c2f5e12c428f958edc364f))
+* **llm:** fit the seed to Vertex and Gemini's int32 field ([#2367](https://github.com/caura-ai/caura/issues/2367)) ([7d6041e](https://github.com/caura-ai/caura/commit/7d6041ec28be309b76466bf3f319b18d39fd4b4f))
+
 ## [3.42.0](https://github.com/caura-ai/caura/compare/backend-v3.41.4...backend-v3.42.0) (2026-11-06)
 
 

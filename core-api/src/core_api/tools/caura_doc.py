@@ -15,7 +15,7 @@ from core_api import mcp_server
 
 from ._builders import mcp_register
 from ._registry import register
-from ._types import OpSpec, ToolSpec
+from ._types import DEFAULT_SURFACE, OpSpec, ToolSpec
 
 _DESCRIPTION = (
     "Structured-document CRUD in named collections. "
@@ -34,6 +34,9 @@ _DESCRIPTION = (
 
 _SPEC = ToolSpec(
     name="caura_doc",
+    title="Manage documents",
+    # Off the directory surface: it mixes reads and writes (see _types.Surface).
+    surfaces=(DEFAULT_SURFACE,),
     description=_DESCRIPTION,
     handler=mcp_server.caura_doc,
     plugin_exposed=True,
@@ -96,7 +99,11 @@ _SPEC = ToolSpec(
                 "(no summary → no embedding → invisible to search). Returns "
                 "up to top_k results ordered by cosine similarity (1.0 = "
                 "identical). Each row includes its own collection so the "
-                "caller can follow up with op=read."
+                "caller can follow up with op=read. Watermark ownership is "
+                "filtered after top_k in scoped and broad searches, so a "
+                "short or empty page does not establish that no owned streams "
+                "exist. Use op=query with pagination to enumerate owned "
+                "watermarks, or op=read for a known document."
             ),
             required_params=("query",),
         ),
@@ -118,7 +125,11 @@ _SPEC = ToolSpec(
         "NOT_FOUND",
         "ORG_ADMIN_REQUIRED",
         "PLAN_LIMIT_READ_ONLY",
+        "RATE_LIMITED",
         "REQUEST_BUDGET_EXCEEDED",
+        "TENANT_MISMATCH",
+        "TENANT_REQUIRED",
+        "TOOL_NOT_ON_SURFACE",
         "UNAUTHORIZED",
         "UNAVAILABLE",
         "UPSTREAM_ERROR",

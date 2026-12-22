@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings
 
 from common.embedding._registry import DEFAULT_LOCAL_EMBEDDING_MODEL
 from common.provider_names import DEFAULT_EMBEDDING_PROVIDER
-from common.storage_auth import read_shared_secret_file
+from common.storage_auth import StorageSecretSettings, read_shared_secret_file
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +26,7 @@ PLATFORM_REQUEST_CEILING_SECONDS = 120.0
 # POSTGRES_PASSWORD, POSTGRES_DB) so the same ``.env`` works for both
 # the database container and the app. Legacy ``ALLOYDB_*`` aliases are
 # accepted for back-compat and will be dropped in a future major.
-class Settings(BaseSettings):
+class Settings(BaseSettings, StorageSecretSettings):
     # NOTE: core-api holds no DB connection — all database access goes through
     # core-storage-api over HTTP (rule 6440b9a6). The former ``postgres_*`` /
     # ``db_pool_*`` settings + ``database_url`` were removed with the engine.
@@ -384,8 +384,22 @@ class Settings(BaseSettings):
     # Bulk write fans out to BULK_MAX_ITEMS=100 memories per request, so a
     # stricter request-level cap keeps the effective memory-write ceiling
     # aligned with the single-write path (2/s * 100 = 200/s vs 10/s single).
+    # One budget for every door that writes up to 100 rows a call:
+    # POST /memories/bulk, POST /ingest/commit and MCP ``caura_write(items)``.
     rate_limit_write_bulk: str = "2/second"
     rate_limit_search: str = "30/second"
+    # One budget for the routes that call a model per request (ingest preview
+    # and file, interview submit, insights generate, evolve report) and their
+    # MCP twins. A preview makes one extraction call per section, up to
+    # ``INGEST_MAX_SECTIONS``, so this counts requests, not model calls.
+    rate_limit_llm: str = "10/minute"
+    # The limits above are per credential, and an org may hold hundreds, so
+    # each also has a tenant-wide bucket: five times its rate, so that agents
+    # working at once under one tenant do not throttle each other.
+    rate_limit_write_tenant: str = "50/second"
+    rate_limit_write_bulk_tenant: str = "10/second"
+    rate_limit_search_tenant: str = "150/second"
+    rate_limit_llm_tenant: str = "50/minute"
     # Per-tenant in-flight concurrency caps (see
     # ``middleware/per_tenant_concurrency.py`` for full rationale).
     # Per-instance state — fleet-wide cap is roughly
@@ -407,6 +421,14 @@ class Settings(BaseSettings):
     # few concurrent cold embeds. Fast-fails 429 like the other
     # route-entry caps rather than queueing behind TEI.
     per_tenant_embed_concurrency: int = 6
+    # Per-tenant cap on in-flight model-calling requests (the
+    # ``rate_limit_llm`` routes and tools). One preview runs up to four
+    # extraction calls at a time and holds a worker thread for its chunking,
+    # so a tenant's previews are what fill the provider quota and thread pool
+    # every tenant's recall shares. Fast-fails 429 like the caps above.
+    per_tenant_llm_concurrency: int = 2
+    # Async interview jobs cannot occupy the interactive model-call slots.
+    per_tenant_background_llm_concurrency: int = 2
     # Deeper bulkhead at the storage roundtrip itself
     # (CAURA-602 follow-up). Smaller than the route-entry caps above
     # because each request only holds the storage slot for the actual
@@ -426,29 +448,16 @@ class Settings(BaseSettings):
     # enough that real exhaustion fails before the request hits the
     # worker.
     per_tenant_acquire_timeout_seconds: float = 0.05
-    # Process-wide cap on concurrently RUNNING contradiction-detection
-    # passes (A19). Every trigger — write, bulk fan-out, back-channel
-    # consumers, post-entity-extraction — schedules detection as an
-    # unbounded fire-and-forget task, so the caps above bound how fast
-    # writes are ADMITTED but nothing bounds how many detections then
-    # run at once: 8 concurrent 100-item bulks leave ~1,600 detection
-    # coroutines racing the moment they commit. Each pass holds up to
-    # ``_ENTITY_CTX_FANOUT_LIMIT`` (8) storage connections during its
-    # Path C context fetch and one LLM judge call for seconds, on the
-    # SAME storage pool (200 conns, 5s pool budget) and provider quota
-    # the foreground request path uses — a big enough burst turns into
-    # foreground PoolTimeouts and judge abstains (#821), i.e. dropped
-    # detections. Global rather than per-tenant because the resources
-    # being protected are process-global; detection is post-commit
-    # background work, so excess passes QUEUE (never shed) and drain in
-    # FIFO order. Sizing: 16 x 8 = 128 worst-instant storage conns
-    # (< 200 with headroom for foreground), 16 concurrent judge calls
-    # is below the enrichment path's accepted worst case (CAURA-627),
-    # and at a ~2s batch judge that sustains ~8 detections/s per
-    # process — comfortably above one saturated tenant's admitted
-    # write rate. Matches ``per_tenant_write_concurrency`` on purpose:
-    # one process keeps pace with one saturated tenant.
+    # Both contradiction paths share bounded round-robin tenant queues.
+    # Excess passes persist a minimal reference rather than waiting without a
+    # ceiling or rejecting the foreground write that already committed.
     contradiction_detection_concurrency: int = 16
+    contradiction_detection_per_tenant_concurrency: int = Field(default=4, ge=1)
+    contradiction_detection_tenant_backlog: int = Field(default=64, ge=1)
+    # Keep a hot retry tenant below half of the fixed 16-job replay pool.
+    background_retry_per_tenant_concurrency: int = Field(default=4, ge=1, le=8)
+    background_retry_poll_seconds: float = Field(default=1, ge=1, le=60)
+    contradiction_detection_global_backlog: int = Field(default=256, ge=1)
     # Process-wide cap on memory-map layouts being built at once
     # (``GET /memories/field``, M-125). An uncached build pages up to 50,000
     # memories with their embeddings off the read replica, decodes them on
@@ -493,6 +502,7 @@ class Settings(BaseSettings):
     # classification record for each confirmed conflict (via the resolver).
     # Additive: it never changes the status/supersedes effect, so retrieval is
     # unaffected. Default False; enable to start populating conflict records.
+    # A tenant's ``write.conflict_records_enabled`` overrides it for that tenant.
     contradiction_write_conflict_record: bool = False
     # A58 — Path D (basis invalidation) in SHADOW mode: after Path A, one
     # bridge LLM call proposes <=3 other predicates of the same subject whose
@@ -520,16 +530,21 @@ class Settings(BaseSettings):
     collaboration_api_url: str = ""
     collaboration_system_send_secret: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
     core_storage_api_url: str = "http://localhost:8002"
-    core_storage_shared_secret: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
-    core_storage_shared_secret_file: str = ""
-
-    @model_validator(mode="after")
-    def resolve_core_storage_shared_secret(self) -> Self:
-        if not self.core_storage_shared_secret.get_secret_value():
-            self.core_storage_shared_secret = SecretStr(
-                read_shared_secret_file(self.core_storage_shared_secret_file)
-            )
-        return self
+    # The Neo4j knowledge graph, written BESIDE the Postgres one: extraction
+    # mirrors each memory's entities and typed relations into it after the
+    # Postgres writes succeed. Empty URI (the default) -> off, and the driver is
+    # never imported. A Neo4j failure is logged and never fails extraction.
+    neo4j_uri: str = ""
+    neo4j_user: str = "neo4j"
+    neo4j_password: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
+    neo4j_database: str = "neo4j"
+    # Which store recall's graph expansion reads. "neo4j" needs NEO4J_URI (checked
+    # at startup) and falls back to Postgres per call when Neo4j errors.
+    graph_read_backend: Literal["postgres", "neo4j"] = "postgres"
+    # How often core-api reconciles Neo4j's memory liveness with Postgres
+    # (services/neo4j_sweep.py): the deletes and quarantines the client cannot
+    # mirror directly. Runs only when NEO4J_URI is set.
+    neo4j_sweep_interval_seconds: int = Field(default=900, ge=60)
 
     @model_validator(mode="after")
     def resolve_admin_api_key(self) -> Self:
@@ -548,6 +563,9 @@ class Settings(BaseSettings):
     # routes GET + tagged-read POST calls here instead of ``core_storage_api_url``;
     # empty keeps today's single-service behaviour (OSS + pre-split deploys).
     core_storage_read_url: str = ""
+    # Optional enterprise receipt lookup; absent configuration leaves evidence unavailable.
+    session_receipt_match_url: str = ""
+    session_receipt_match_audience: str = ""
     # Public base URL of THIS API as callers reach it (e.g. https://api.caura.ai).
     # When set, the OpenAPI spec gains a ``servers`` block so generated clients
     # and agents resolve relative paths correctly; empty emits no servers block.
@@ -620,6 +638,12 @@ class Settings(BaseSettings):
     platform_embedding_model: str = ""  # e.g. "text-embedding-3-small"
 
     @model_validator(mode="after")
+    def _neo4j_reads_need_neo4j(self) -> "Settings":
+        if self.graph_read_backend == "neo4j" and not self.neo4j_uri:
+            raise ValueError("GRAPH_READ_BACKEND=neo4j requires NEO4J_URI")
+        return self
+
+    @model_validator(mode="after")
     def _prefer_the_new_api_key_name(self) -> "Settings":
         """Collapse the two accepted spellings onto the field auth.py reads.
 
@@ -641,6 +665,8 @@ class Settings(BaseSettings):
         "per_tenant_search_concurrency",
         "per_tenant_write_concurrency",
         "per_tenant_embed_concurrency",
+        "per_tenant_llm_concurrency",
+        "per_tenant_background_llm_concurrency",
         "per_tenant_storage_write_concurrency",
         "per_tenant_storage_search_concurrency",
         "contradiction_detection_concurrency",

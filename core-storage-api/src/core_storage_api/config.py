@@ -8,7 +8,7 @@ from urllib.parse import quote
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from common.storage_auth import read_shared_secret_file
+from common.storage_auth import StorageSecretSettings
 from core_storage_api.db_tls import is_deployed_environment, tls_connect_args
 
 # The "local-dev compatibility default" this preserved is retired: the whole
@@ -27,7 +27,7 @@ def _alloydb_database_url(*, host: str, port: int, user: str, password: str, dat
     )
 
 
-class Settings(BaseSettings):
+class Settings(BaseSettings, StorageSecretSettings):
     # ``extra="ignore"`` mirrors core-api/core-worker so a shared monorepo
     # ``.env`` file (e.g. with OPENAI_API_KEY for core-api) doesn't fail
     # this service's ``Settings()`` construction at import time. Without
@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     environment: Literal["development", "production", "sandbox"] = "development"
+    # Outbound background model attempts across all services/credentials.
+    background_llm_attempts_per_minute: int = Field(default=120, ge=1, le=100000)
+    background_llm_concurrency: int = Field(default=4, ge=1, le=1000)
 
     # Database — writes go to the primary at ``database_url``. Reads
     # route to ``read_database_url`` when it's set (e.g. a managed-Postgres
@@ -111,6 +114,32 @@ class Settings(BaseSettings):
     # Env: SCORED_SEARCH_STATEMENT_TIMEOUT_MS.
     scored_search_statement_timeout_ms: int = Field(default=30_000, ge=0)
 
+    # Postgres ``statement_timeout`` for /memories/entity-overlap-candidates,
+    # set the same way as the scored-search cap above. The only caller is the
+    # background contradiction pass, which records a timeout as a missed check
+    # and moves on, so this can be tighter than a search's cap. On 2026-11-18
+    # this query took 80% of the read pool's execution time and pinned its CPU
+    # at 100%; requests ran to Cloud Run's 120s limit and kept running after it.
+    # In that week's unsaturated bursts the median call took 3.9s and 4% ran
+    # past 15s; in the saturated hours over half did. The tenant filter on the
+    # query's entities is the fix and should leave this cap rarely firing; the
+    # cap bounds what a plan regression can cost. A timed-out query answers
+    # 504. 0 disables the cap.
+    # Env: ENTITY_OVERLAP_STATEMENT_TIMEOUT_MS.
+    entity_overlap_statement_timeout_ms: int = Field(default=15_000, ge=0)
+
+    # Postgres ``statement_timeout`` for one /memories/near-duplicates batch
+    # (the crystallizer's dedup sweep), set with SET LOCAL on its transaction.
+    # Its callers give up at 120s: core-api's storage read timeout and the
+    # writer's Cloud Run request timeout. Without a cap the batch runs on
+    # after both. In prod one tenant's 500-row batch ran 770s on the primary
+    # every night (2026-11-18 02:00 UTC, Query Insights), a core's worth of
+    # CPU for 13 minutes, and its result went nowhere. 60s is far above a
+    # healthy batch (under 2s) and leaves the 504 time to reach core-api,
+    # which retries the window smaller. 0 disables the cap.
+    # Env: NEAR_DUPLICATES_STATEMENT_TIMEOUT_MS.
+    near_duplicates_statement_timeout_ms: int = Field(default=60_000, ge=0)
+
     # Field-signature timeouts surface as storage 503 / core-api 429. Tune this
     # for large corpora whose full visible-row signature needs more time. The
     # 30s default matches scored search and stays below core-api's 45s budget.
@@ -158,22 +187,13 @@ class Settings(BaseSettings):
     # migrations, skips write routes, and uses the read-pool URL as
     # its primary connection.
     core_storage_role: Literal["writer", "reader", "hybrid"] = "hybrid"
-    # Internal caller credential. Empty is deliberately not an auth bypass:
-    # the middleware rejects every HTTP request until a value is configured.
-    core_storage_shared_secret: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
-    core_storage_shared_secret_file: str = ""
+    # The internal caller credential, ``core_storage_shared_secret``, comes from
+    # ``StorageSecretSettings``. Empty is deliberately not an auth bypass: the
+    # middleware rejects every HTTP request until a value is configured.
     # ``GET /_debug/pg_locks`` (contention triage) answers only when this is on
     # (L-75). Off by default: it reads session state from pg_stat_activity, so
     # turn it on for a load test or an incident and back off afterwards.
     core_storage_debug_endpoints: bool = False
-
-    @model_validator(mode="after")
-    def resolve_core_storage_shared_secret(self) -> Settings:
-        if not self.core_storage_shared_secret.get_secret_value():
-            self.core_storage_shared_secret = SecretStr(
-                read_shared_secret_file(self.core_storage_shared_secret_file)
-            )
-        return self
 
     # Logging
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"

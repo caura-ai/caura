@@ -17,6 +17,9 @@ concurrency:
 env:
   PYTHON_VERSION: "3.13"
   UV_VERSION: "0.9.26"
+  # Managed Pythons come from Astral's mirror, not GitHub release assets,
+  # which have failed setup with 504s (tests/test_workflow_uv_python_mirror.py).
+  UV_PYTHON_INSTALL_MIRROR: "https://releases.astral.sh/github/python-build-standalone/releases/download"
 
 jobs:
   evidence-registry:
@@ -52,7 +55,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js (for plugin version-sync + type-check)
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -86,7 +89,7 @@ jobs:
         run: cd plugin && npm test
 
       - name: Install uv
-        uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
@@ -579,7 +582,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js (for the reviewer sandbox's pinned CLI)
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -593,7 +596,7 @@ jobs:
         run: bash .github/scripts/install_review_sandbox.sh
 
       - name: Install uv
-        uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
@@ -751,7 +754,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true

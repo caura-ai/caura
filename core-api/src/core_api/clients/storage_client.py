@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
@@ -16,14 +17,16 @@ from common import permanent_failure
 from common.constants import DOCUMENT_STATUS_CHANGED
 from common.events.lifecycle_purge_request import MEMORY_RETENTION_MAX_DAYS
 from common.http_retry import CONNECT_PHASE_MAX_ATTEMPTS, with_connect_phase_retry, with_retry
+from common.identity_token import evict as _evict_id_token
+from common.identity_token import fetch_auth_header
 from common.settings_version import SETTINGS_CHANGED
 from common.storage_auth import is_storage_shared_secret_rejection
 from common.usage import per_tenant
-from core_api.clients.identity_token import evict as _evict_id_token
-from core_api.clients.identity_token import fetch_auth_header
+from core_api.clients.defer_batch import DeferBatcher
 from core_api.config import settings
 from core_api.constants import STORAGE_CONNECT_TIMEOUT_SECONDS, STORAGE_READ_TIMEOUT_SECONDS
 from core_api.request_phase import phase
+from core_api.services import neo4j_graph
 
 logger = logging.getLogger(__name__)
 
@@ -326,6 +329,15 @@ class KeystoneUpsertPayload(TypedDict):
 _client: CoreStorageClient | None = None
 
 
+def _deferral_outcome(outcome: object) -> BaseException | None:
+    """One ``/defer`` answer as a batch outcome: ``None`` if it was saved."""
+    if isinstance(outcome, BaseException):
+        return outcome
+    if isinstance(outcome, dict) and outcome.get("queued") is True:
+        return None
+    return RuntimeError("retry was not acknowledged")
+
+
 def get_storage_client() -> CoreStorageClient:
     """Return the singleton storage client."""
     global _client
@@ -405,6 +417,8 @@ class CoreStorageClient:
         # Anchor fire-and-forget pool-close tasks so they aren't GC'd while
         # pending (Python 3.12+ warns otherwise); discard on completion.
         self._background_tasks: set[asyncio.Task] = set()
+        # Retry references wait here to be saved together; see defer_batch.
+        self._defer_batcher: DeferBatcher | None = None
 
     @staticmethod
     def _make_pool() -> httpx.AsyncClient:
@@ -724,6 +738,18 @@ class CoreStorageClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def _put(self, path: str, data: dict) -> httpx.Response:
+        """PUT, retried only when the request provably never left. The caller
+        reads the status, since what a conflict means is the route's own."""
+        headers = await self._auth_headers(read=False)
+
+        def _do() -> Awaitable[httpx.Response]:
+            return self._http.put(f"{self._prefix}{path}", json=data, headers=headers)
+
+        resp = await self._execute(_do, retry=with_connect_phase_retry, label=f"PUT {path}")
+        self._maybe_evict_on_auth_error(resp, read=False)
+        return resp
+
     async def _delete(self, path: str, **params: Any) -> bool:
         headers = await self._auth_headers(read=False)
 
@@ -844,6 +870,102 @@ class CoreStorageClient:
                 _storage_detail(exc.response), _storage_duplicate_fields(exc.response)
             ) from exc
 
+    async def list_due_background_tenants(
+        self, *, after_tenant: str | None = None, limit: int = 32
+    ) -> list[str]:
+        params: dict = {"background_due": True, "limit": limit}
+        if after_tenant is not None:
+            params["after_tenant"] = after_tenant
+        result = await self._get("/tenants/active", read=False, **params)
+        tenants = result.get("tenant_ids") if isinstance(result, dict) else None
+        if (
+            not isinstance(tenants, list)
+            or len(tenants) > limit
+            or any(not isinstance(tenant, str) or not tenant.strip() for tenant in tenants)
+            or tenants != sorted(set(tenants))
+            or (after_tenant is not None and any(tenant <= after_tenant for tenant in tenants))
+        ):
+            raise RuntimeError("Invalid background tenant discovery")
+        return tenants
+
+    async def reserve_background_attempt(self, **payload) -> dict:
+        return await self._post("/background-work/reserve", payload, idempotent=True)  # type: ignore[return-value]
+
+    async def release_background_attempt(self, **payload) -> dict:
+        return await self._post("/background-work/release", payload, idempotent=True)  # type: ignore[return-value]
+
+    async def check_background_admission(self, **payload) -> dict:
+        # Best effort: its caller ignores a failed check, so retrying a 5xx
+        # would only add load to a storage that is already struggling. Only a
+        # request that never left is retried (the ``_post`` default).
+        return await self._post("/background-work/admission", payload)  # type: ignore[return-value]
+
+    async def defer_background_work(self, payload: dict) -> dict:
+        """Save one retry reference, in one request with any deferred alongside it.
+
+        Raises this reference's error if it was not saved. See ``defer_batch``.
+        """
+        loop = asyncio.get_running_loop()
+        if self._defer_batcher is None or self._defer_batcher.loop is not loop:
+            self._defer_batcher = DeferBatcher(self._send_deferrals)
+        await self._defer_batcher.submit(payload)
+        return {"queued": True}
+
+    async def _send_deferrals(self, items: list[dict]) -> list[BaseException | None]:
+        # One request per tenant: /defer-batch writes every row under the one
+        # tenant the request names. Each reference gets its own tenant's outcome.
+        by_tenant: dict[str, list[int]] = {}
+        for index, item in enumerate(items):
+            by_tenant.setdefault(item.get("tenant_id"), []).append(index)
+        results = await asyncio.gather(
+            *(
+                self._send_tenant_deferrals(tenant_id, [items[i] for i in indexes])
+                for tenant_id, indexes in by_tenant.items()
+            ),
+            return_exceptions=True,
+        )
+        outcomes: list[BaseException | None] = [None] * len(items)
+        for indexes, result in zip(by_tenant.values(), results, strict=True):
+            for index, outcome in zip(
+                indexes, result if isinstance(result, list) else [result] * len(indexes), strict=True
+            ):
+                outcomes[index] = outcome
+        return outcomes
+
+    async def _send_tenant_deferrals(self, tenant_id: str, items: list[dict]) -> list[BaseException | None]:
+        payload = {
+            "tenant_id": tenant_id,
+            "items": [{key: value for key, value in item.items() if key != "tenant_id"} for item in items],
+        }
+        try:
+            result = await self._post("/background-work/defer-batch", payload, idempotent=True)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            # A writer older than the batch endpoint, as during a rolling
+            # deploy: one request per reference, each with its own outcome.
+            outcomes = await asyncio.gather(
+                *(self._post("/background-work/defer", item, idempotent=True) for item in items),
+                return_exceptions=True,
+            )
+            return [_deferral_outcome(outcome) for outcome in outcomes]
+        if not isinstance(result, dict) or result.get("queued") != len(items):
+            raise RuntimeError("retry batch was not acknowledged")
+        return [None] * len(items)
+
+    async def claim_background_work(self, tenant_id: str, *, limit: int = 1) -> list[dict]:
+        result = await self._post("/background-work/claim", {"tenant_id": tenant_id, "limit": limit})
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("items"), list)
+            or len(result["items"]) > limit
+        ):
+            raise RuntimeError("Invalid background work claim")
+        return result["items"]
+
+    async def finish_background_work(self, payload: dict) -> dict:
+        return await self._post("/background-work/finish", payload, idempotent=True)  # type: ignore[return-value]
+
     async def get_memory(
         self, memory_id: str, tenant_id: str, *, read: bool = True, include_held: bool = False
     ) -> dict | None:
@@ -885,7 +1007,10 @@ class CoreStorageClient:
         reached other tenants' rows. Positional and non-defaulted so a caller
         cannot omit it and quietly get the old behaviour back.
         """
-        return await self._delete(f"/memories/{memory_id}", tenant_id=tenant_id)
+        deleted = await self._delete(f"/memories/{memory_id}", tenant_id=tenant_id)
+        if deleted:
+            await neo4j_graph.mark_memories_deleted(tenant_id, [memory_id])
+        return deleted
 
     async def drop_memory(self, memory_id: str, tenant_id: str) -> bool:
         """A governance drop: soft-delete one memory and clear its text.
@@ -1386,6 +1511,7 @@ class CoreStorageClient:
         layer — a repeat call for an already-purged tenant returns zeros.
         """
         result = await self._post("/purge/tenant-data", {"tenant_id": tenant_id})
+        await neo4j_graph.purge(tenant_id)
         return result.get("deleted", {})  # type: ignore[union-attr,return-value]
 
     async def purge_fleet_data(self, tenant_id: str, fleet_id: str) -> dict[str, int]:
@@ -1395,6 +1521,7 @@ class CoreStorageClient:
         storage layer — a repeat call for an already-purged fleet returns zeros.
         """
         result = await self._post("/purge/fleet-data", {"tenant_id": tenant_id, "fleet_id": fleet_id})
+        await neo4j_graph.purge(tenant_id, fleet_id)
         return result.get("deleted", {})  # type: ignore[union-attr,return-value]
 
     async def count_tenant_data(self, tenant_id: str) -> dict[str, int]:
@@ -1735,6 +1862,9 @@ class CoreStorageClient:
     async def soft_delete_by_ids(self, tenant_id: str, ids: list[str]) -> int:
         """Soft-delete live memories by id (tenant-scoped); returns count."""
         result = await self._post("/memories/soft-delete-by-ids", {"tenant_id": tenant_id, "ids": ids})
+        # Every id, not only the ones this call deleted: one already deleted is
+        # deleted in Neo4j too. A no-op unless NEO4J_URI is set; never raises.
+        await neo4j_graph.mark_memories_deleted(tenant_id, ids)
         return (result or {}).get("deleted", 0)  # type: ignore[union-attr]
 
     async def list_memories_by_filters(self, data: dict) -> list[dict]:
@@ -1753,12 +1883,13 @@ class CoreStorageClient:
         return result  # type: ignore[return-value]
 
     async def memory_field_signature(self, data: dict) -> dict:
-        """``{count, embedded, newest}`` over the rows the memory field would
-        place — the field layout cache's change-detector.
+        """``{count, embedded, newest, revision}`` over the rows the memory
+        field would place — the field layout cache's change-detector.
 
         ``data`` carries ``{tenant_id, caller_agent_id?, caller_tenant_id?,
         fleet_id?, include_scope_agent?}``, the visibility arguments of
-        ``list_memories_by_filters``.
+        ``list_memories_by_filters``, plus optional ``window`` (only the newest
+        that many rows; adds ``more``) and ``newer_than`` (adds ``newer``).
         """
         result = await self._post("/memories/field-signature", data, read=True)
         if result is None:
@@ -1777,6 +1908,75 @@ class CoreStorageClient:
         if result is None:
             raise RuntimeError("core-storage-api /memories/field-page returned 404")
         return result  # type: ignore[return-value]
+
+    # -- saved field layouts (core-storage ``/projections``) -------------
+
+    async def projection_claim(self, tenant_id: str, claim_token: str, lease_seconds: int) -> dict:
+        """Claim the tenant's next layout fit: ``{claimed, model_version,
+        fitted_at}``, the last two naming the model saved so far."""
+        body = {"tenant_id": tenant_id, "claim_token": claim_token, "lease_seconds": lease_seconds}
+        return await self._post("/projections/claim", body)  # type: ignore[return-value]
+
+    async def projection_release(self, tenant_id: str, claim_token: str) -> bool:
+        """Give up a claim without saving a model."""
+        result = await self._post(
+            "/projections/release", {"tenant_id": tenant_id, "claim_token": claim_token}
+        )
+        return bool(result.get("released"))  # type: ignore[union-attr]
+
+    async def projection_model_get(self, tenant_id: str) -> dict:
+        """The tenant's saved model and whether a fit is running; every model
+        field is null for a tenant never fitted."""
+        result = await self._get(f"/projections/model/{_path_segment(tenant_id)}")
+        if result is None:
+            raise RuntimeError("core-storage-api /projections/model returned 404")
+        return result
+
+    async def projection_model_save(
+        self,
+        tenant_id: str,
+        claim_token: str,
+        *,
+        model_version: str,
+        kind: str,
+        dim: int,
+        n_fit: int,
+        params: bytes,
+    ) -> bool:
+        """Save a fit. False when ``claim_token`` no longer holds the claim."""
+        resp = await self._put(
+            "/projections/model",
+            {
+                "tenant_id": tenant_id,
+                "claim_token": claim_token,
+                "model_version": model_version,
+                "kind": kind,
+                "dim": dim,
+                "n_fit": n_fit,
+                "params_b64": base64.b64encode(params).decode("ascii"),
+            },
+        )
+        if resp.status_code == 409:
+            return False
+        resp.raise_for_status()
+        return True
+
+    async def projection_positions_save(
+        self, tenant_id: str, model_version: str, items: list[dict], claim_token: str | None = None
+    ) -> int | None:
+        """Save up to 2,000 ``{memory_id, x, y, cluster, row_version}``. None
+        when ``model_version`` is neither the saved model's nor the live
+        claim's; storage skips memories that changed since they were read."""
+        body: dict[str, Any] = {"tenant_id": tenant_id, "model_version": model_version, "items": items}
+        if claim_token is not None:
+            body["claim_token"] = claim_token
+        try:
+            result = await self._post("/projections/positions", body)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 409:
+                return None
+            raise
+        return int(result["saved"])  # type: ignore[call-overload]
 
     async def memory_stats_breakdown(self, data: dict) -> dict:
         """Visibility-scoped stats breakdown (MCP ``caura_stats``).
@@ -2075,7 +2275,10 @@ class CoreStorageClient:
         return (result or {}).get("recorded", 0)  # type: ignore[union-attr]
 
     async def list_baton_recipients(self, tenant_id: str, baton_id: str) -> list[dict]:
-        """One baton's receiver rows (``agent_id, state, accepted_at, accepted_via``), for the bus's status read."""
+        """One baton's receiver rows (``agent_id, from_agent, state, accepted_at, accepted_via``).
+
+        For the bus's status read, and for checking who may tag a memory with the baton.
+        """
         result = await self._get(f"/batons/{baton_id}/recipients", tenant_id=tenant_id)
         return (result or {}).get("recipients", [])
 
@@ -2255,10 +2458,13 @@ class CoreStorageClient:
         tenant_id: str,
         fleet_id: str | None = None,
         reader: dict | None = None,
+        limit: int | None = None,
     ) -> dict:
         params: dict[str, Any] = {"tenant_id": tenant_id, **_entity_reader_params(reader)}
         if fleet_id is not None:
             params["fleet_id"] = fleet_id
+        if limit is not None:
+            params["limit"] = limit
         return await self._get("/entities/full-graph", **params) or {}
 
     async def list_entities(
@@ -2563,17 +2769,30 @@ class CoreStorageClient:
     # =====================================================================
 
     async def upsert_document(
-        self, data: dict, *, expected_status: Sequence[str | None] | None = None
+        self,
+        data: dict,
+        *,
+        expected_status: Sequence[str | None] | None = None,
+        expected_content_hash: str | None = None,
+        expected_updated_at: str | None = None,
     ) -> dict:
         """Write a whole document.
 
         ``expected_status`` (L-24) lists the ``data.status`` values the stored
         document may hold for the write to land, ``None`` among them meaning it
         may not exist yet. Otherwise storage writes nothing and this raises
-        ``DocumentStatusChangedError``. Without it the write replaces whatever
-        is stored.
+        ``DocumentStatusChangedError``. Optional content-hash and storage
+        timestamp predicates bind review writes to an existing version; a
+        mismatch also writes nothing. Without predicates the write replaces
+        whatever is stored.
         """
-        body = data if expected_status is None else {**data, "expected_status": list(expected_status)}
+        body = dict(data)
+        if expected_status is not None:
+            body["expected_status"] = list(expected_status)
+        if expected_content_hash is not None:
+            body["expected_content_hash"] = expected_content_hash
+        if expected_updated_at is not None:
+            body["expected_updated_at"] = expected_updated_at
         try:
             return await self._post("/documents", body)  # type: ignore[return-value]
         except httpx.HTTPStatusError as exc:
@@ -3277,6 +3496,48 @@ class CoreStorageClient:
     async def upsert_node(self, data: dict) -> dict:
         return await self._post("/fleet/nodes", data)  # type: ignore[return-value]
 
+    async def upsert_skill_delivery_record(self, data: dict) -> dict:
+        """Publish only through the reserved approval writer, never generic upsert."""
+        return await self._post(
+            "/skill-delivery/records",
+            {
+                "tenant_id": data["tenant_id"],
+                "doc_id": data["doc_id"],
+                "data": data["data"],
+            },
+        )  # type: ignore[return-value]
+
+    async def read_skill_delivery_records(
+        self,
+        *,
+        tenant_id: str,
+        doc_ids: list[str],
+        node_id: str,
+        owner_principal: str,
+    ) -> list[dict]:
+        """Only active catalog pointers and this receiver, from the primary."""
+        records = await self._post(
+            "/skill-delivery/records/read",
+            {
+                "tenant_id": tenant_id,
+                "doc_ids": doc_ids,
+                "node_id": node_id,
+                "owner_principal": owner_principal,
+            },
+            read=False,
+        )
+        if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
+            raise RuntimeError("Invalid skill approval lookup response")
+        return records
+
+    async def get_node_binding(self, tenant_id: str, node_id: str) -> dict | None:
+        """Credential binding from the primary; never authorize from a replica."""
+        return await self._post_optional(
+            "/fleet/nodes/get",
+            {"tenant_id": tenant_id, "node_id": node_id},
+            read=False,
+        )
+
     async def list_nodes(self, tenant_id: str, fleet_id: str | None = None) -> list[dict]:
         params: dict[str, Any] = {"tenant_id": tenant_id}
         if fleet_id is not None:
@@ -3560,6 +3821,43 @@ class CoreStorageClient:
     # =====================================================================
     # Audit
     # =====================================================================
+
+    async def record_keystone_fetch(self, data: dict) -> dict:
+        """A bounded direct write; the caller coalesces attempts and sets its deadline."""
+        return await self._post("/keystone-fetches", data)  # type: ignore[return-value]
+
+    async def match_keystone_fetches(self, data: dict) -> dict:
+        """Read the writer for immediate evidence; this POST never mutates rows."""
+        from common.keystone_fetches import MAX_CHECKS
+
+        checks = data["checks"]
+        if not 1 <= len(checks) <= MAX_CHECKS:
+            raise ValueError("expected 1 to 100 checks")
+        groups: dict[str, list[tuple[int, dict]]] = {}
+        for i, check in enumerate(checks):
+            groups.setdefault(check["tenant_id"], []).append((i, check))
+        results: list[dict] = [{} for _ in checks]
+        for tenant_id, group in groups.items():
+            response = await self._post(
+                "/keystone-fetches/match",
+                {"tenant_id": tenant_id, "checks": [check for _, check in group]},
+                idempotent=True,
+            )
+            if not isinstance(response, dict) or not isinstance(response.get("results"), list):
+                raise ValueError("invalid storage match response")
+            if len(response["results"]) != len(group):
+                raise ValueError("incomplete storage match response")
+            if any(not isinstance(result, dict) for result in response["results"]):
+                raise ValueError("invalid storage match result")
+            for (i, _), result in zip(group, response["results"], strict=True):
+                results[i] = result
+        return {"results": results}
+
+    async def purge_expired_keystone_fetches(self, tenant_id: str, limit: int) -> dict:
+        """Delete one bounded batch of a tenant's fetch records past retention."""
+        return await self._post(  # type: ignore[return-value]
+            "/keystone-fetches/purge-expired", {"tenant_id": tenant_id, "limit": limit}
+        )
 
     async def create_audit_log(self, data: dict) -> dict:
         return await self._post("/audit-logs", data)  # type: ignore[return-value]

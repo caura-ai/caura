@@ -1,4 +1,7 @@
-"""Tests for CAURA-591 Part B Y3 — Cloud Run identity-token fetching."""
+"""Tests for CAURA-591 Part B Y3 — Cloud Run identity-token fetching.
+
+Covers ``common.identity_token``, which core-api and core-worker share.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +15,7 @@ pytestmark = pytest.mark.asyncio
 def _reset_caches() -> None:
     """Clear module-level caches + lock dict directly — no production
     test-helper seam needed."""
-    from core_api.clients import identity_token
+    from common import identity_token
 
     identity_token._cache.clear()
     identity_token._failure_cache.clear()
@@ -22,7 +25,7 @@ def _reset_caches() -> None:
 async def test_returns_empty_header_when_no_credentials() -> None:
     """Permanent no-creds env (google.auth unimportable) — cached at
     the full TTL so we don't reimport on every request."""
-    from core_api.clients import identity_token
+    from common import identity_token
 
     _reset_caches()
     with patch.object(
@@ -45,7 +48,7 @@ async def test_returns_empty_header_when_no_credentials() -> None:
 
 
 async def test_caches_token_across_calls() -> None:
-    from core_api.clients import identity_token
+    from common import identity_token
 
     _reset_caches()
     call_count = 0
@@ -66,7 +69,7 @@ async def test_same_dict_returned_across_calls() -> None:
     """The cache stores the pre-built header dict; successive calls
     must return the SAME object so we don't pay the allocation +
     f-string cost per request on the hot path."""
-    from core_api.clients import identity_token
+    from common import identity_token
 
     _reset_caches()
     with patch.object(identity_token, "_fetch_blocking", lambda _aud: "tok"):
@@ -76,7 +79,7 @@ async def test_same_dict_returned_across_calls() -> None:
 
 
 async def test_caches_per_audience() -> None:
-    from core_api.clients import identity_token
+    from common import identity_token
 
     _reset_caches()
     with patch.object(identity_token, "_fetch_blocking", lambda aud: f"tok:{aud}"):
@@ -90,7 +93,7 @@ async def test_transient_failure_does_not_lock_out_auth() -> None:
     """A fetch exception must NOT be cached at the 50-min TTL —
     otherwise a brief startup hiccup would disable auth for an hour.
     Only the 30-s failure cooldown holds."""
-    from core_api.clients import identity_token
+    from common import identity_token
 
     _reset_caches()
 
@@ -118,7 +121,7 @@ async def test_transient_failure_does_not_lock_out_auth() -> None:
 async def test_evict_drops_cached_entries() -> None:
     """Called on 401 from storage client; next fetch must re-hit the
     metadata server rather than return the stale cached token."""
-    from core_api.clients import identity_token
+    from common import identity_token
 
     _reset_caches()
     call_count = 0
@@ -136,7 +139,7 @@ async def test_evict_drops_cached_entries() -> None:
 
 
 async def test_evict_is_idempotent_on_unknown_audience() -> None:
-    from core_api.clients import identity_token
+    from common import identity_token
 
     _reset_caches()
     # No cache entry for this audience — evict must not raise.
@@ -148,7 +151,7 @@ async def test_per_audience_locks_allow_concurrent_refreshes() -> None:
     single global lock — each audience has its own."""
     import asyncio
 
-    from core_api.clients import identity_token
+    from common import identity_token
 
     _reset_caches()
 

@@ -54,6 +54,17 @@ def code_for_status(status: int) -> str:
     return STATUS_TO_CODE.get(status, f"HTTP_{status}")
 
 
+def upstream_status_is_retryable(status: int) -> bool:
+    """True for an upstream (storage-api etc.) status a caller can wait out: any 5xx, and 429.
+
+    ``app.upstream_http_error_handler`` answers these with a retryable 503. A
+    4xx is a bug in the request this service sent, so it stays a 500. Code that
+    catches an upstream error, and would otherwise turn it into a 500 of its
+    own, uses this to decide which errors to re-raise to that handler.
+    """
+    return status >= 500 or status == 429
+
+
 def make_error_payload(
     code: str,
     message: str,
@@ -169,6 +180,17 @@ AUTH_KEPT_PRIVATE_BY_POLICY = "KEPT_PRIVATE_BY_POLICY"
 # auth codes above were minted for: one status carrying several reasons leaves
 # the caller guessing.
 REQUEST_BUDGET_EXCEEDED = "REQUEST_BUDGET_EXCEEDED"
+
+
+# ── Code for a tool called on a connection that does not list it ──────────
+#
+# The MCP server serves two tool sets (``core_api.tools.Surface``): the
+# default one, and the Claude connector-directory one, which replaces the two
+# op-dispatched tools that mix reads and writes with narrower tools. A tool is
+# callable exactly where ``tools/list`` names it; calling one elsewhere answers
+# this code, with a message naming the tool to use instead. MCP-only: REST has
+# no tool surfaces.
+TOOL_NOT_ON_SURFACE = "TOOL_NOT_ON_SURFACE"
 
 
 # ── Code for a deployment with no embedder (L-224) ────────────────────────

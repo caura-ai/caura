@@ -1,0 +1,151 @@
+name: Dependabot approve
+
+# Approves a Dependabot pull request once it is green, so the one human step
+# left on it is the merge. It never merges and never turns on auto-merge.
+#
+# The rules for an approval are in .github/scripts/dependabot_approve.py.
+# tests/test_dependabot_approve.py holds that script and this file in place.
+#
+# A DRY RUN UNTIL SWITCHED ON. The repository variable DEPENDABOT_APPROVE_MODE
+# decides what a run does:
+#   unset, or anything else  report what would be approved; approve nothing
+#   on                       approve
+#   off                      do not run
+# A manual run is a dry run unless its box is unticked and the variable is `on`.
+#
+# Whose approval. This repository does not let a workflow's own token approve
+# pull requests, and should not: with that setting on, anyone who can push a
+# branch can have a workflow approve their own pull request. The approval is
+# posted instead with a token minted from the caura-release App, narrowed to
+# pull requests. The App's key is in the `release-please` environment, which
+# only main can deploy to, so no pull request's copy of a workflow can read it.
+# release-please.yml is the other reader of that key.
+#
+# It cannot rebase. Dependabot refuses `@dependabot rebase` from a workflow's
+# token and from any App (dependabot/dependabot-core#9147). A pull request that
+# is behind main waits for a person to comment it. Do not rebase one by hand
+# instead: a branch that anyone but Dependabot pushed is never approved here.
+#
+# Triggers. `workflow_run` fires when a workflow that produces a required check
+# finishes on a Dependabot branch, so the approval follows the last green check
+# by about a minute, before main moves again. The hourly run catches what that
+# misses. Every run reads all open Dependabot pull requests through the API.
+# Nothing from the triggering event reaches the script, and no pull request's
+# code is checked out or run.
+
+on:
+  workflow_run:
+    workflows: ["CI", "DCO", "Legacy-name ratchet"]
+    types: [completed]
+    branches: ["dependabot/**"]
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report what would be approved, and approve nothing."
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: dependabot-approve
+  cancel-in-progress: false
+
+env:
+  # Main's required status checks, one per line. A pull request is approved
+  # only after each of these has succeeded on its head commit, on top of every
+  # other check there having passed. Branch protection is a setting this file
+  # cannot read: when a required check is added or renamed there, change it
+  # here too. A name missing here can make an approval earlier than the merge
+  # gate. It cannot let a failing pull request merge.
+  REQUIRED_CHECKS: |
+    CI
+    dco
+    Legacy-name ratchet
+    Do-not-touch sentinel
+    core-api image bakes a real version
+
+jobs:
+  dry-run:
+    name: Report what would be approved
+    if: >-
+      github.repository == 'caura-ai/caura'
+      && vars.DEPENDABOT_APPROVE_MODE != 'off'
+      && (vars.DEPENDABOT_APPROVE_MODE != 'on' || inputs.dry_run)
+      && (github.event_name != 'workflow_run'
+      || github.event.workflow_run.actor.login == 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # the script, the branch activity log, the comparison with main
+      pull-requests: read # pull requests, their commits and reviews
+      checks: read # check runs on the head commit
+      statuses: read # commit statuses on the head commit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Report
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MODE: dry-run
+        run: python3 .github/scripts/dependabot_approve.py
+
+  approve:
+    name: Approve green Dependabot pull requests
+    if: >-
+      github.repository == 'caura-ai/caura'
+      && vars.DEPENDABOT_APPROVE_MODE == 'on'
+      && !inputs.dry_run
+      && (github.event_name != 'workflow_run'
+      || github.event.workflow_run.actor.login == 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release-please
+    permissions:
+      contents: read # the script, the branch activity log, the comparison with main
+      pull-requests: read # pull requests, their commits and reviews
+      checks: read # check runs on the head commit
+      statuses: read # commit statuses on the head commit
+    steps:
+      # The environment's branch rule is what withholds the key from other
+      # refs; this refuses anything else before a token exists.
+      - name: Require this repository's main branch
+        env:
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = caura-ai/caura
+          test "$REPOSITORY_ID" = 1222639711
+          test "$GITHUB_REF" = refs/heads/main
+          case "$GITHUB_EVENT_NAME" in
+            workflow_run|schedule|workflow_dispatch) ;;
+            *) exit 1 ;;
+          esac
+
+      # Pull requests only: this token can review, and cannot push or merge.
+      - name: Mint App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          # The caura-release App's Client ID. It is public, so it lives here; only
+          # the private key is a secret.
+          client-id: Iv23liJAMLLlQtdvIRd0
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: caura-ai
+          repositories: caura
+          permission-pull-requests: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Approve
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          APPROVE_TOKEN: ${{ steps.app-token.outputs.token }}
+          MODE: "on"
+        run: python3 .github/scripts/dependabot_approve.py
