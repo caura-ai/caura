@@ -10,6 +10,18 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [3.57.3](https://github.com/caura-ai/caura/compare/backend-v3.57.2...backend-v3.57.3) (2026-12-26)
+
+
+### Dependencies
+
+* Bump the "weekly" group with 9 updates across multiple ecosystems ([#2606](https://github.com/caura-ai/caura/issues/2606)) ([b2e3b6c](https://github.com/caura-ai/caura/commit/b2e3b6c2a749763531a730c26573a4a4389957d3))
+
+
+### Code Refactoring
+
+* **core-api:** make SearchProfileUpdate a class for mypy 2.5 ([#2607](https://github.com/caura-ai/caura/issues/2607)) ([3d8cb9c](https://github.com/caura-ai/caura/commit/3d8cb9c3358a20f2fbeb6ed0fe5d0ebc7d27c47d))
+
 ## [3.57.2](https://github.com/caura-ai/caura/compare/backend-v3.57.1...backend-v3.57.2) (2026-12-26)
 
 

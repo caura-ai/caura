@@ -4,6 +4,13 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [2.29.3](https://github.com/caura-ai/caura/compare/plugin-v2.29.2...plugin-v2.29.3) (2026-12-26)
+
+
+### Dependencies
+
+* Bump the "weekly" group with 9 updates across multiple ecosystems ([#2606](https://github.com/caura-ai/caura/issues/2606)) ([b2e3b6c](https://github.com/caura-ai/caura/commit/b2e3b6c2a749763531a730c26573a4a4389957d3))
+
 ## [2.29.2](https://github.com/caura-ai/caura/compare/plugin-v2.29.1...plugin-v2.29.2) (2026-12-02)
 
 
