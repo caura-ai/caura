@@ -40,7 +40,7 @@ openai>=3.65.0,<4
 python-dateutil>=4.0.0,<5
 httpx>=0.29.0,<1
 httpx2>=2.18.0,<3
-mcp>=2.3.0,<3
+mcp>=2.4.0,<3
 
 # Auth: password hashing, TOTP, encryption
 argon2-cffi>=25.1.0

@@ -1699,7 +1699,7 @@ def _drop_unserved_handlers() -> None:
     # The attribute path needs its own guard, not just the per-method one below:
     # this runs at import, so an AttributeError here aborts module import and
     # takes the service down at startup — the exact outcome the per-method
-    # warning exists to avoid. `mcp>=2.1.1,<3` accepts later 2.x releases,
+    # warning exists to avoid. `mcp>=2.4.0,<3` accepts later 2.x releases,
     # including one that renames these.
     try:
         handlers = mcp._lowlevel_server._request_handlers
