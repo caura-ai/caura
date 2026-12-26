@@ -1637,12 +1637,17 @@ _PROFILE_FIELDS: dict[str, Any] = {
 # "model_config". Strict for the same reason as every other mutation body — a
 # tune that misspells ``min_similarity`` currently returns 200 with the knob
 # untouched, which reads as "the knob did nothing" rather than "you typo'd it".
-SearchProfileUpdate = create_model(
-    "SearchProfileUpdate",
-    __doc__="Per-agent search tuning knobs. All fields optional — only override what you set.",
+_SearchProfileFields: Any = create_model(
+    "_SearchProfileFields",
     __config__=STRICT_WRITE_BODY,
     **_PROFILE_FIELDS,
 )
+
+
+# A class, not the variable ``create_model`` returns: the tune route annotates its
+# body with this name, and mypy 2.5 rejects a variable used as a type.
+class SearchProfileUpdate(_SearchProfileFields):
+    """Per-agent search tuning knobs. All fields optional — only override what you set."""
 
 
 # --- Background Task ---
