@@ -6,6 +6,8 @@ embeddings already could (``PLATFORM_EMBEDDING_BASE_URL``). Operator env only:
 tenant config cannot set it.
 """
 
+import importlib
+import os
 from unittest.mock import MagicMock
 
 import pytest
@@ -29,6 +31,24 @@ def test_blank_keeps_openai(monkeypatch):
 def test_set_is_used_without_trailing_slash(monkeypatch):
     monkeypatch.setenv("PLATFORM_LLM_BASE_URL", "http://127.0.0.1:8787/v1/")
     assert openai_chat_base_url() == "http://127.0.0.1:8787/v1"
+
+
+def test_openai_chat_base_url_env_is_used(monkeypatch):
+    import common.llm.constants as constants
+
+    original_env = os.environ.get("OPENAI_CHAT_BASE_URL")
+    monkeypatch.delenv("PLATFORM_LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_CHAT_BASE_URL", "http://openai-env.internal/v1")
+    importlib.reload(constants)
+    try:
+        assert constants.OPENAI_CHAT_BASE_URL == "http://openai-env.internal/v1"
+        assert constants.openai_chat_base_url() == "http://openai-env.internal/v1"
+    finally:
+        if original_env is None:
+            monkeypatch.delenv("OPENAI_CHAT_BASE_URL", raising=False)
+        else:
+            monkeypatch.setenv("OPENAI_CHAT_BASE_URL", original_env)
+        importlib.reload(constants)
 
 
 def test_openai_resolution_follows_the_setting(monkeypatch):
