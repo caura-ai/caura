@@ -10,6 +10,13 @@ Only the most recent releases are listed below. Every release, including those
 no longer shown here, is published with its full notes at
 [github.com/caura-ai/caura/releases](https://github.com/caura-ai/caura/releases).
 
+## [3.57.2](https://github.com/caura-ai/caura/compare/backend-v3.57.1...backend-v3.57.2) (2026-12-26)
+
+
+### Dependencies
+
+* require mcp 2.4.0 and refresh the tool-list baseline ([#2604](https://github.com/caura-ai/caura/issues/2604)) ([72bcd57](https://github.com/caura-ai/caura/commit/72bcd578fbbc25c4d0fb25d63ca5f3e2d1011a47))
+
 ## [3.57.1](https://github.com/caura-ai/caura/compare/backend-v3.57.0...backend-v3.57.1) (2026-12-14)
 
 
