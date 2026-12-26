@@ -7,7 +7,6 @@
       "properties": {
         "op": {
           "description": "write|read|query|delete|list_collections|search.",
-          "title": "Op",
           "type": "string"
         },
         "collection": {
@@ -20,8 +19,7 @@
             }
           ],
           "default": null,
-          "description": "Collection. Required for write|read|query|delete|search; omitted for list_collections.",
-          "title": "Collection"
+          "description": "Collection. Required for write|read|query|delete|search; omitted for list_collections."
         },
         "doc_id": {
           "anyOf": [
@@ -33,8 +31,7 @@
             }
           ],
           "default": null,
-          "description": "op=write|read|delete.",
-          "title": "Doc Id"
+          "description": "op=write|read|delete."
         },
         "data": {
           "anyOf": [
@@ -47,8 +44,7 @@
             }
           ],
           "default": null,
-          "description": "op=write.",
-          "title": "Data"
+          "description": "op=write."
         },
         "where": {
           "anyOf": [
@@ -61,8 +57,7 @@
             }
           ],
           "default": null,
-          "description": "op=query.",
-          "title": "Where"
+          "description": "op=query."
         },
         "order_by": {
           "anyOf": [
@@ -74,31 +69,26 @@
             }
           ],
           "default": null,
-          "description": "op=query.",
-          "title": "Order By"
+          "description": "op=query."
         },
         "order": {
           "default": "asc",
           "description": "op=query: asc|desc.",
-          "title": "Order",
           "type": "string"
         },
         "limit": {
           "default": 20,
           "description": "op=query: 1-100.",
-          "title": "Limit",
           "type": "integer"
         },
         "offset": {
           "default": 0,
           "description": "op=query: 0 or more.",
-          "title": "Offset",
           "type": "integer"
         },
         "agent_id": {
           "default": "mcp-agent",
           "description": "Agent this call is attributed to; agent-scoped reads filter by it. Hosted callers must pass a real one.",
-          "title": "Agent Id",
           "type": "string"
         },
         "fleet_id": {
@@ -111,8 +101,7 @@
             }
           ],
           "default": null,
-          "description": "op=write; optional scoping filter for op=list_collections|search.",
-          "title": "Fleet Id"
+          "description": "op=write; optional scoping filter for op=list_collections|search."
         },
         "query": {
           "anyOf": [
@@ -124,26 +113,22 @@
             }
           ],
           "default": null,
-          "description": "op=search: natural-language query.",
-          "title": "Query"
+          "description": "op=search: natural-language query."
         },
         "top_k": {
           "default": 5,
           "description": "op=search: max results (1-50).",
-          "title": "Top K",
           "type": "integer"
         },
         "force": {
           "default": false,
           "description": "op=write: overwrite past the shrink guard; an agent needs trust 3.",
-          "title": "Force",
           "type": "boolean"
         }
       },
       "required": [
         "op"
       ],
-      "title": "caura_docArguments",
       "type": "object"
     },
     "execution": null,
@@ -166,14 +151,12 @@
       "properties": {
         "entity_id": {
           "description": "The UUID of the entity to look up.",
-          "title": "Entity Id",
           "type": "string"
         }
       },
       "required": [
         "entity_id"
       ],
-      "title": "caura_entity_getArguments",
       "type": "object"
     },
     "execution": null,
@@ -196,12 +179,10 @@
       "properties": {
         "outcome": {
           "description": "Natural-language description of what happened.",
-          "title": "Outcome",
           "type": "string"
         },
         "outcome_type": {
           "description": "success|failure|partial.",
-          "title": "Outcome Type",
           "type": "string"
         },
         "related_ids": {
@@ -218,19 +199,16 @@
             }
           ],
           "default": null,
-          "description": "Memory UUIDs that influenced the action.",
-          "title": "Related Ids"
+          "description": "Memory UUIDs that influenced the action."
         },
         "scope": {
           "default": "agent",
           "description": "agent|fleet|all.",
-          "title": "Scope",
           "type": "string"
         },
         "agent_id": {
           "default": "mcp-agent",
           "description": "Agent this call is attributed to; agent-scoped reads filter by it. Hosted callers must pass a real one.",
-          "title": "Agent Id",
           "type": "string"
         },
         "fleet_id": {
@@ -243,8 +221,7 @@
             }
           ],
           "default": null,
-          "description": "Required when scope='fleet'.",
-          "title": "Fleet Id"
+          "description": "Required when scope='fleet'."
         },
         "idempotency_key": {
           "anyOf": [
@@ -256,15 +233,13 @@
             }
           ],
           "default": null,
-          "description": "A retry with the same key replays the first answer.",
-          "title": "Idempotency Key"
+          "description": "A retry with the same key replays the first answer."
         }
       },
       "required": [
         "outcome",
         "outcome_type"
       ],
-      "title": "caura_evolveArguments",
       "type": "object"
     },
     "execution": null,
@@ -287,13 +262,11 @@
       "properties": {
         "focus": {
           "description": "contradictions|failures|stale|divergence|patterns|discover.",
-          "title": "Focus",
           "type": "string"
         },
         "scope": {
           "default": "agent",
           "description": "agent|fleet|all.",
-          "title": "Scope",
           "type": "string"
         },
         "fleet_id": {
@@ -306,20 +279,17 @@
             }
           ],
           "default": null,
-          "description": "Required when scope='fleet'.",
-          "title": "Fleet Id"
+          "description": "Required when scope='fleet'."
         },
         "agent_id": {
           "default": "mcp-agent",
           "description": "Agent this call is attributed to; agent-scoped reads filter by it. Hosted callers must pass a real one.",
-          "title": "Agent Id",
           "type": "string"
         }
       },
       "required": [
         "focus"
       ],
-      "title": "caura_insightsArguments",
       "type": "object"
     },
     "execution": null,
@@ -343,7 +313,6 @@
         "agent_id": {
           "default": "mcp-agent",
           "description": "Agent this call is attributed to; agent-scoped reads filter by it. Hosted callers must pass a real one.",
-          "title": "Agent Id",
           "type": "string"
         },
         "fleet_id": {
@@ -356,11 +325,9 @@
             }
           ],
           "default": null,
-          "description": "Defaults to your home fleet; fleet- and agent-scoped rules need one.",
-          "title": "Fleet Id"
+          "description": "Defaults to your home fleet; fleet- and agent-scoped rules need one."
         }
       },
-      "title": "caura_keystonesArguments",
       "type": "object"
     },
     "execution": null,
@@ -383,12 +350,10 @@
       "properties": {
         "op": {
           "description": "set|delete.",
-          "title": "Op",
           "type": "string"
         },
         "doc_id": {
           "description": "Stable slug identifying the rule.",
-          "title": "Doc Id",
           "type": "string"
         },
         "title": {
@@ -401,8 +366,7 @@
             }
           ],
           "default": null,
-          "description": "op=set: human-readable title.",
-          "title": "Title"
+          "description": "op=set: human-readable title."
         },
         "content": {
           "anyOf": [
@@ -414,8 +378,7 @@
             }
           ],
           "default": null,
-          "description": "op=set: the rule text.",
-          "title": "Content"
+          "description": "op=set: the rule text."
         },
         "scope": {
           "anyOf": [
@@ -427,8 +390,7 @@
             }
           ],
           "default": null,
-          "description": "op=set: tenant|fleet|agent.",
-          "title": "Scope"
+          "description": "op=set: tenant|fleet|agent."
         },
         "weight": {
           "anyOf": [
@@ -440,8 +402,7 @@
             }
           ],
           "default": null,
-          "description": "op=set: low|med|high.",
-          "title": "Weight"
+          "description": "op=set: low|med|high."
         },
         "fleet_id": {
           "anyOf": [
@@ -453,8 +414,7 @@
             }
           ],
           "default": null,
-          "description": "op=set: required for scope=fleet|agent; omit for scope=tenant.",
-          "title": "Fleet Id"
+          "description": "op=set: required for scope=fleet|agent; omit for scope=tenant."
         },
         "agent_id": {
           "anyOf": [
@@ -466,8 +426,7 @@
             }
           ],
           "default": null,
-          "description": "op=set: TARGET agent the rule binds to — required for scope=agent, must be omitted for scope=tenant or scope=fleet. This is NOT the caller's identity (which is derived from the API key or gateway headers); it's the agent whose behaviour the rule constrains.",
-          "title": "Agent Id"
+          "description": "op=set: TARGET agent the rule binds to — required for scope=agent, must be omitted for scope=tenant or scope=fleet. This is NOT the caller's identity (which is derived from the API key or gateway headers); it's the agent whose behaviour the rule constrains."
         },
         "author_user_id": {
           "anyOf": [
@@ -479,8 +438,7 @@
             }
           ],
           "default": null,
-          "description": "op=set: ignored; the authenticated user is recorded.",
-          "title": "Author User Id"
+          "description": "op=set: ignored; the authenticated user is recorded."
         },
         "caller_agent_id": {
           "anyOf": [
@@ -492,15 +450,13 @@
             }
           ],
           "default": null,
-          "description": "Your agent id when the credential carries none; held to trust >= 2.",
-          "title": "Caller Agent Id"
+          "description": "Your agent id when the credential carries none; held to trust >= 2."
         }
       },
       "required": [
         "op",
         "doc_id"
       ],
-      "title": "caura_keystones_setArguments",
       "type": "object"
     },
     "execution": null,
@@ -524,13 +480,11 @@
         "agent_id": {
           "default": "mcp-agent",
           "description": "Agent this call is attributed to; agent-scoped reads filter by it. Hosted callers must pass a real one.",
-          "title": "Agent Id",
           "type": "string"
         },
         "scope": {
           "default": "agent",
           "description": "agent|fleet|all. 'agent' (default) = your memories only (trust ≥ 1). 'fleet' = cross-agent in a fleet: your OWN fleet is trust ≥ 1, a different fleet trust ≥ 2. 'all' = tenant-wide (trust ≥ 2).",
-          "title": "Scope",
           "type": "string"
         },
         "fleet_id": {
@@ -543,8 +497,7 @@
             }
           ],
           "default": null,
-          "description": "Fleet. When scope='fleet' and omitted, defaults to your home fleet.",
-          "title": "Fleet Id"
+          "description": "Fleet. When scope='fleet' and omitted, defaults to your home fleet."
         },
         "written_by": {
           "anyOf": [
@@ -556,8 +509,7 @@
             }
           ],
           "default": null,
-          "description": "Author.",
-          "title": "Written By"
+          "description": "Author."
         },
         "memory_type": {
           "anyOf": [
@@ -569,8 +521,7 @@
             }
           ],
           "default": null,
-          "description": "Type.",
-          "title": "Memory Type"
+          "description": "Type."
         },
         "status": {
           "anyOf": [
@@ -582,8 +533,7 @@
             }
           ],
           "default": null,
-          "description": "Status.",
-          "title": "Status"
+          "description": "Status."
         },
         "weight_min": {
           "anyOf": [
@@ -595,8 +545,7 @@
             }
           ],
           "default": null,
-          "description": "Min weight 0-1.",
-          "title": "Weight Min"
+          "description": "Min weight 0-1."
         },
         "weight_max": {
           "anyOf": [
@@ -608,8 +557,7 @@
             }
           ],
           "default": null,
-          "description": "Max weight 0-1.",
-          "title": "Weight Max"
+          "description": "Max weight 0-1."
         },
         "created_after": {
           "anyOf": [
@@ -621,8 +569,7 @@
             }
           ],
           "default": null,
-          "description": "ISO8601.",
-          "title": "Created After"
+          "description": "ISO8601."
         },
         "created_before": {
           "anyOf": [
@@ -634,25 +581,21 @@
             }
           ],
           "default": null,
-          "description": "ISO8601.",
-          "title": "Created Before"
+          "description": "ISO8601."
         },
         "sort": {
           "default": "created_at",
           "description": "created_at|weight|recall_count.",
-          "title": "Sort",
           "type": "string"
         },
         "order": {
           "default": "desc",
           "description": "asc|desc.",
-          "title": "Order",
           "type": "string"
         },
         "limit": {
           "default": 25,
           "description": "1-50.",
-          "title": "Limit",
           "type": "integer"
         },
         "cursor": {
@@ -665,13 +608,11 @@
             }
           ],
           "default": null,
-          "description": "Pagination cursor.",
-          "title": "Cursor"
+          "description": "Pagination cursor."
         },
         "include_deleted": {
           "default": false,
           "description": "Trust-3 only.",
-          "title": "Include Deleted",
           "type": "boolean"
         },
         "baton_id": {
@@ -684,11 +625,9 @@
             }
           ],
           "default": null,
-          "description": "Only rows linked to this handoff baton.",
-          "title": "Baton Id"
+          "description": "Only rows linked to this handoff baton."
         }
       },
-      "title": "caura_listArguments",
       "type": "object"
     },
     "execution": null,
@@ -711,13 +650,11 @@
       "properties": {
         "op": {
           "description": "read|update|transition|delete|bulk_delete|lineage|verify|unverify|send_correction|confirm_correction|read_baton|accept_baton.",
-          "title": "Op",
           "type": "string"
         },
         "memory_id": {
           "default": "",
           "description": "UUID. Required except for op=bulk_delete and the *_correction, *_baton ops.",
-          "title": "Memory Id",
           "type": "string"
         },
         "memory_ids": {
@@ -733,8 +670,7 @@
             }
           ],
           "default": null,
-          "description": "op=bulk_delete: list of memory UUIDs (max 1000).",
-          "title": "Memory Ids"
+          "description": "op=bulk_delete: list of memory UUIDs (max 1000)."
         },
         "status": {
           "anyOf": [
@@ -746,8 +682,7 @@
             }
           ],
           "default": null,
-          "description": "op=transition.",
-          "title": "Status"
+          "description": "op=transition."
         },
         "content": {
           "anyOf": [
@@ -759,8 +694,7 @@
             }
           ],
           "default": null,
-          "description": "op=update.",
-          "title": "Content"
+          "description": "op=update."
         },
         "memory_type": {
           "anyOf": [
@@ -772,8 +706,7 @@
             }
           ],
           "default": null,
-          "description": "op=update.",
-          "title": "Memory Type"
+          "description": "op=update."
         },
         "weight": {
           "anyOf": [
@@ -785,8 +718,7 @@
             }
           ],
           "default": null,
-          "description": "op=update; 0-1.",
-          "title": "Weight"
+          "description": "op=update; 0-1."
         },
         "title": {
           "anyOf": [
@@ -798,8 +730,7 @@
             }
           ],
           "default": null,
-          "description": "op=update.",
-          "title": "Title"
+          "description": "op=update."
         },
         "metadata": {
           "anyOf": [
@@ -812,8 +743,7 @@
             }
           ],
           "default": null,
-          "description": "op=update.",
-          "title": "Metadata"
+          "description": "op=update."
         },
         "source_uri": {
           "anyOf": [
@@ -825,32 +755,27 @@
             }
           ],
           "default": null,
-          "description": "op=update.",
-          "title": "Source Uri"
+          "description": "op=update."
         },
         "correction_id": {
           "default": "",
           "description": "op=send_correction|confirm_correction.",
-          "title": "Correction Id",
           "type": "string"
         },
         "baton_id": {
           "default": "",
           "description": "op=read_baton|accept_baton.",
-          "title": "Baton Id",
           "type": "string"
         },
         "agent_id": {
           "default": "mcp-agent",
           "description": "Agent this call is attributed to; agent-scoped reads filter by it. Hosted callers must pass a real one.",
-          "title": "Agent Id",
           "type": "string"
         }
       },
       "required": [
         "op"
       ],
-      "title": "caura_manageArguments",
       "type": "object"
     },
     "execution": null,
@@ -873,13 +798,11 @@
       "properties": {
         "query": {
           "description": "NL query.",
-          "title": "Query",
           "type": "string"
         },
         "agent_id": {
           "default": "mcp-agent",
           "description": "Agent this call is attributed to; agent-scoped reads filter by it. Hosted callers must pass a real one.",
-          "title": "Agent Id",
           "type": "string"
         },
         "filter_agent_id": {
@@ -892,8 +815,7 @@
             }
           ],
           "default": null,
-          "description": "Filter by author.",
-          "title": "Filter Agent Id"
+          "description": "Filter by author."
         },
         "memory_type": {
           "anyOf": [
@@ -905,8 +827,7 @@
             }
           ],
           "default": null,
-          "description": "Filter by type.",
-          "title": "Memory Type"
+          "description": "Filter by type."
         },
         "status": {
           "anyOf": [
@@ -918,8 +839,7 @@
             }
           ],
           "default": null,
-          "description": "Filter by status.",
-          "title": "Status"
+          "description": "Filter by status."
         },
         "fleet_ids": {
           "anyOf": [
@@ -934,13 +854,11 @@
             }
           ],
           "default": null,
-          "description": "Restrict fleets.",
-          "title": "Fleet Ids"
+          "description": "Restrict fleets."
         },
         "include_brief": {
           "default": false,
           "description": "Add LLM summary.",
-          "title": "Include Brief",
           "type": "boolean"
         },
         "top_k": {
@@ -953,8 +871,7 @@
             }
           ],
           "default": null,
-          "description": "Max results, default 5. Values above 200 are capped to 200. Superseded hits add their newest correction beyond this cap, marked injected:true.",
-          "title": "Top K"
+          "description": "Max results, default 5. Values above 200 are capped to 200. Superseded hits add their newest correction beyond this cap, marked injected:true."
         },
         "valid_at": {
           "anyOf": [
@@ -966,8 +883,7 @@
             }
           ],
           "default": null,
-          "description": "As-of ISO 8601 date: filter to rows valid then; relative dates resolve against it. Tenant freshness_reference=1 anchors freshness too.",
-          "title": "Valid At"
+          "description": "As-of ISO 8601 date: filter to rows valid then; relative dates resolve against it. Tenant freshness_reference=1 anchors freshness too."
         },
         "min_similarity": {
           "anyOf": [
@@ -979,19 +895,16 @@
             }
           ],
           "default": null,
-          "description": "Cosine floor 0.0-1.0; overrides the tuned profile for this call.",
-          "title": "Min Similarity"
+          "description": "Cosine floor 0.0-1.0; overrides the tuned profile for this call."
         },
         "diagnostic": {
           "default": false,
           "description": "Return retrieval trace; results unchanged, never bumps recall_count.",
-          "title": "Diagnostic",
           "type": "boolean"
         },
         "verified_only": {
           "default": false,
           "description": "Only tool-observed or human-verified rows.",
-          "title": "Verified Only",
           "type": "boolean"
         },
         "baton_id": {
@@ -1004,14 +917,12 @@
             }
           ],
           "default": null,
-          "description": "Only rows linked to this handoff baton.",
-          "title": "Baton Id"
+          "description": "Only rows linked to this handoff baton."
         }
       },
       "required": [
         "query"
       ],
-      "title": "caura_recallArguments",
       "type": "object"
     },
     "execution": null,
@@ -1035,7 +946,6 @@
         "scope": {
           "default": "agent",
           "description": "agent|fleet|all. 'agent' (default) = your memories only (trust ≥ 1). 'fleet' = aggregate cross-agent in a fleet: your OWN fleet trust ≥ 1, a different fleet trust ≥ 2. 'all' = tenant-wide (trust ≥ 2).",
-          "title": "Scope",
           "type": "string"
         },
         "fleet_id": {
@@ -1048,13 +958,11 @@
             }
           ],
           "default": null,
-          "description": "Filter by fleet. When scope='fleet' and omitted, defaults to your home fleet.",
-          "title": "Fleet Id"
+          "description": "Filter by fleet. When scope='fleet' and omitted, defaults to your home fleet."
         },
         "agent_id": {
           "default": "mcp-agent",
           "description": "Agent this call is attributed to; agent-scoped reads filter by it. Hosted callers must pass a real one.",
-          "title": "Agent Id",
           "type": "string"
         },
         "memory_type": {
@@ -1067,8 +975,7 @@
             }
           ],
           "default": null,
-          "description": "Filter by type.",
-          "title": "Memory Type"
+          "description": "Filter by type."
         },
         "status": {
           "anyOf": [
@@ -1080,17 +987,14 @@
             }
           ],
           "default": null,
-          "description": "Filter by status.",
-          "title": "Status"
+          "description": "Filter by status."
         },
         "include_deleted": {
           "default": false,
           "description": "When true, also return 'deleted' (soft-deleted count) and 'total_including_deleted'. 'total' and breakdowns stay non-deleted regardless.",
-          "title": "Include Deleted",
           "type": "boolean"
         }
       },
-      "title": "caura_statsArguments",
       "type": "object"
     },
     "execution": null,
@@ -1114,7 +1018,6 @@
         "agent_id": {
           "default": "mcp-agent",
           "description": "Agent this call is attributed to; agent-scoped reads filter by it. Hosted callers must pass a real one.",
-          "title": "Agent Id",
           "type": "string"
         },
         "top_k": {
@@ -1127,8 +1030,7 @@
             }
           ],
           "default": null,
-          "description": "1-200.",
-          "title": "Top K"
+          "description": "1-200."
         },
         "min_similarity": {
           "anyOf": [
@@ -1140,8 +1042,7 @@
             }
           ],
           "default": null,
-          "description": "0.1-0.9.",
-          "title": "Min Similarity"
+          "description": "0.1-0.9."
         },
         "fts_weight": {
           "anyOf": [
@@ -1153,8 +1054,7 @@
             }
           ],
           "default": null,
-          "description": "0=semantic, 1=keyword.",
-          "title": "Fts Weight"
+          "description": "0=semantic, 1=keyword."
         },
         "freshness_floor": {
           "anyOf": [
@@ -1166,8 +1066,7 @@
             }
           ],
           "default": null,
-          "description": "0-1.",
-          "title": "Freshness Floor"
+          "description": "0-1."
         },
         "freshness_decay_days": {
           "anyOf": [
@@ -1179,8 +1078,7 @@
             }
           ],
           "default": null,
-          "description": "7-730.",
-          "title": "Freshness Decay Days"
+          "description": "7-730."
         },
         "recall_boost_cap": {
           "anyOf": [
@@ -1192,8 +1090,7 @@
             }
           ],
           "default": null,
-          "description": "1-3.",
-          "title": "Recall Boost Cap"
+          "description": "1-3."
         },
         "recall_decay_window_days": {
           "anyOf": [
@@ -1205,8 +1102,7 @@
             }
           ],
           "default": null,
-          "description": "7-365.",
-          "title": "Recall Decay Window Days"
+          "description": "7-365."
         },
         "graph_max_hops": {
           "anyOf": [
@@ -1218,8 +1114,7 @@
             }
           ],
           "default": null,
-          "description": "0-3.",
-          "title": "Graph Max Hops"
+          "description": "0-3."
         },
         "similarity_blend": {
           "anyOf": [
@@ -1231,13 +1126,11 @@
             }
           ],
           "default": null,
-          "description": "0-1.",
-          "title": "Similarity Blend"
+          "description": "0-1."
         },
         "reset": {
           "default": false,
           "description": "Clear every tuned knob.",
-          "title": "Reset",
           "type": "boolean"
         },
         "reset_knobs": {
@@ -1253,11 +1146,9 @@
             }
           ],
           "default": null,
-          "description": "Clear only these knobs; others are kept.",
-          "title": "Reset Knobs"
+          "description": "Clear only these knobs; others are kept."
         }
       },
-      "title": "caura_tuneArguments",
       "type": "object"
     },
     "execution": null,
@@ -1288,8 +1179,7 @@
             }
           ],
           "default": null,
-          "description": "Single-write text.",
-          "title": "Content"
+          "description": "Single-write text."
         },
         "items": {
           "anyOf": [
@@ -1305,13 +1195,11 @@
             }
           ],
           "default": null,
-          "description": "Batch of objects, ≤100; each needs 'content'.",
-          "title": "Items"
+          "description": "Batch of objects, ≤100; each needs 'content'."
         },
         "agent_id": {
           "default": "mcp-agent",
           "description": "Agent this call is attributed to; agent-scoped reads filter by it. Hosted callers must pass a real one.",
-          "title": "Agent Id",
           "type": "string"
         },
         "fleet_id": {
@@ -1324,8 +1212,7 @@
             }
           ],
           "default": null,
-          "description": "Fleet scope.",
-          "title": "Fleet Id"
+          "description": "Fleet scope."
         },
         "visibility": {
           "anyOf": [
@@ -1337,8 +1224,7 @@
             }
           ],
           "default": null,
-          "description": "scope_team|scope_org|scope_agent.",
-          "title": "Visibility"
+          "description": "scope_team|scope_org|scope_agent."
         },
         "memory_type": {
           "anyOf": [
@@ -1350,8 +1236,7 @@
             }
           ],
           "default": null,
-          "description": "Type (single only).",
-          "title": "Memory Type"
+          "description": "Type (single only)."
         },
         "weight": {
           "anyOf": [
@@ -1363,8 +1248,7 @@
             }
           ],
           "default": null,
-          "description": "0-1 (single only).",
-          "title": "Weight"
+          "description": "0-1 (single only)."
         },
         "source_uri": {
           "anyOf": [
@@ -1376,8 +1260,7 @@
             }
           ],
           "default": null,
-          "description": "Single only.",
-          "title": "Source Uri"
+          "description": "Single only."
         },
         "run_id": {
           "anyOf": [
@@ -1389,8 +1272,7 @@
             }
           ],
           "default": null,
-          "description": "Single only.",
-          "title": "Run Id"
+          "description": "Single only."
         },
         "observed_at": {
           "anyOf": [
@@ -1402,8 +1284,7 @@
             }
           ],
           "default": null,
-          "description": "ISO time (single only).",
-          "title": "Observed At"
+          "description": "ISO time (single only)."
         },
         "trace_id": {
           "anyOf": [
@@ -1415,8 +1296,7 @@
             }
           ],
           "default": null,
-          "description": "Single only; default: session.",
-          "title": "Trace Id"
+          "description": "Single only; default: session."
         },
         "tool_call_id": {
           "anyOf": [
@@ -1428,8 +1308,7 @@
             }
           ],
           "default": null,
-          "description": "Single only.",
-          "title": "Tool Call Id"
+          "description": "Single only."
         },
         "metadata": {
           "anyOf": [
@@ -1442,8 +1321,7 @@
             }
           ],
           "default": null,
-          "description": "Metadata (single only). Your summary/tags survive enrichment.",
-          "title": "Metadata"
+          "description": "Metadata (single only). Your summary/tags survive enrichment."
         },
         "status": {
           "anyOf": [
@@ -1455,8 +1333,7 @@
             }
           ],
           "default": null,
-          "description": "Status (single only).",
-          "title": "Status"
+          "description": "Status (single only)."
         },
         "write_mode": {
           "anyOf": [
@@ -1468,11 +1345,9 @@
             }
           ],
           "default": null,
-          "description": "fast|strong|auto (single only). 'strong' embeds inline — searchable at once.",
-          "title": "Write Mode"
+          "description": "fast|strong|auto (single only). 'strong' embeds inline — searchable at once."
         }
       },
-      "title": "caura_writeArguments",
       "type": "object"
     },
     "execution": null,

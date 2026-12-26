@@ -198,7 +198,15 @@ FIXTURES = Path(__file__).parent / "fixtures"
 # roughly 5 tokens a tool. Ceiling 5945 -> 6295, raised by exactly the delta,
 # leaving 0. The directory surface's list (16 tools) is not under this gate:
 # this fixture is the default surface's.
-CEILING_TOKENS = 6295
+#
+# 2026-12-26 (mcp 2.4.0): 5709 cl100k (-586), measured with tiktoken from the
+# fixture. The SDK stopped publishing the ``title`` it generated from each
+# parameter's name ("Op" for ``op``), which said nothing the name does not. The
+# titles we set ourselves, on each tool and in its annotations, are still sent.
+# No description or parameter changed. mcp's floor moved to 2.4.0 in the same
+# change, because an older SDK still sends the generated titles and fails the
+# live match below. Ceiling 6295 -> 5709, lowered by exactly the delta, leaving 0.
+CEILING_TOKENS = 5709
 
 
 def _count(path: Path) -> int:
