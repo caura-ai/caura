@@ -51,7 +51,7 @@ cachetools>=8.0.5,<9
 # The optional Neo4j graph core-api writes when NEO4J_URI is set.
 neo4j>=6.4.1,<7
 
-croniter>=8.0.0
+croniter>=8.0.1
 
 # Redis cache (optional — falls back to in-memory if not configured)
 redis[hiredis]>=8.2.1,<9
